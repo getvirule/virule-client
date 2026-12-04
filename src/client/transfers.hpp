@@ -157,6 +157,27 @@ inline constexpr DWORD kPollWithoutWakeMs = 60000;
 inline constexpr DWORD kPausedPollMs = 60000;
 
 // ------------------------------------------------------------ digests ----
+// ---- a job record that is actually written (2026-12-03).
+// ed::write_job is atomic (a flushed temp file, then MoveFileExW with
+// REPLACE_EXISTING), and that replace FAILS with ERROR_ACCESS_DENIED while
+// anyone else has the record open at that instant: the bridge's
+// transfer_status and the Admin read these records, an antivirus scan opens
+// new files, and the transfer harness polls them every 150 ms (measured:
+// "move gle=5" on a driver save). A failed replace leaves the OLD state on
+// disk while the driver goes on with the new one, so the next pass repeated
+// finished work and a finished job read as unfinished for a whole backoff.
+// The record is therefore written again, briefly, until the replace lands
+// (a reader holds it for milliseconds), and a write that still fails is
+// reported to the caller, never dropped silently.
+inline constexpr int kJobWriteAttempts = 20;   // about 1.2 s in all
+inline bool write_job_record(const fs::path& root, const ed::Job& j) {
+    for (int attempt = 0; attempt < kJobWriteAttempts; ++attempt) {
+        if (attempt > 0) Sleep(static_cast<DWORD>(10 + 5 * attempt));
+        if (ed::write_job(root, j)) return true;
+    }
+    return false;
+}
+
 
 #if defined(_WIN32)
 inline std::string digest_hex(const wchar_t* alg_name, const unsigned char* data, size_t n) {
@@ -404,17 +425,20 @@ inline std::string control(const std::string& payload, const fs::path& root) {
     ed::Job j;
     if (ed::install_for_assignment(root, assignment, j)) {
         if (action == "pause" && (j.state == "queued" || j.state == "downloading")) {
-            j.state = "paused"; j.paused = true; j.updated_utc = utc_now(); ed::write_job(root, j);
+            j.state = "paused"; j.paused = true; j.updated_utc = utc_now(); (void)write_job_record(root, j);
         } else if (action == "resume" && j.state == "paused") {
-            j.state = "downloading"; j.paused = false; j.updated_utc = utc_now(); ed::write_job(root, j);
+            j.state = "downloading"; j.paused = false; j.updated_utc = utc_now(); (void)write_job_record(root, j);
         } else if (action == "retry" && j.state == "failed" && !j.security_held) {
             j.state = "queued"; j.paused = false; j.error.clear(); j.attempts = 0; j.next_attempt_utc = 0;
-            j.updated_utc = utc_now(); ed::write_job(root, j);
+            j.updated_utc = utc_now(); (void)write_job_record(root, j);
         }
     }
     return "{\"type\":\"transfer_control\",\"ok\":true}";
 }
 
+        // The in-memory pause/retry sets above already steer the driver; the
+        // record follows them (write_job_record: a busy record is written
+        // again until the replace lands).
 // ----------------------------------------------------------- the pass ----
 
 struct DriverConfig {
@@ -453,12 +477,18 @@ inline bool game_busy(const DriverConfig& cfg, const std::string& assignment_id)
 }
 
 // Every write of a job; a CHANGED STATE is noted for the Admin (a byte count
-// moving is not: the Admin reads a moving job on its own cadence).
+// moving is not: the Admin reads a moving job on its own cadence). The
+// record is written until the replace lands (write_job_record); a write that
+// still fails is logged, never dropped silently (the next save writes the
+// whole state again; without one, the next pass repeats the step from the
+// older record, which every service step answers idempotently).
 inline void save(const DriverConfig& cfg, ed::Job& j) {
     static std::mutex m;
     static std::map<std::string, std::string> last;
     j.updated_utc = utc_now();
-    ed::write_job(cfg.root, j);
+    if (!write_job_record(cfg.root, j) && cfg.log) {
+        cfg.log("transfers: " + j.id + " could not record its state (" + j.state + ")");
+    }
     bool moved = false;
     {
         std::lock_guard<std::mutex> lock(m);
@@ -1990,7 +2020,7 @@ inline bool begin_removal(const fs::path& root, const std::string& assignment_id
     j.state = "removing";
     j.next_attempt_utc = 0;
     j.updated_utc = utc_now();
-    return ed::write_job(root, j);
+    return write_job_record(root, j);
 }
 
 // The bridge's transfer_status (local only): every job, bounded.
