@@ -171,15 +171,26 @@ function Get-RemoteAssetHash([string]$tag, [string]$asset) {
 
 # Verifies what the world actually downloads: the PUBLIC direct asset URL.
 function Verify-PublicAsset([string]$url, [string]$expectedSha, [string]$label) {
-    $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
-    } catch {
-        Fail "$label not downloadable from $url ($($_.Exception.Message))"
+    # A REPLACED asset (a re-signed manifest.json, -ResignLive) can be served
+    # from GitHub's CDN with its previous bytes for a short while after the
+    # upload (observed on staging 2026-12-04). Wrong bytes are re-read for a
+    # bounded propagation window (12 x 5 s) before the publish fails; only the
+    # exact bytes ever pass.
+    $h = ''
+    for ($round = 1; $round -le 12; $round++) {
+        $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
+        } catch {
+            Fail "$label not downloadable from $url ($($_.Exception.Message))"
+        }
+        $h = Sha256 $tmp
+        Remove-TempDir $tmp
+        if ($h -eq $expectedSha) { break }
+        Write-Host "--    $label at $url still serves other bytes (round $round of 12); waiting for propagation"
+        Start-Sleep -Seconds 5
     }
-    $h = Sha256 $tmp
-    Remove-TempDir $tmp
     if ($h -ne $expectedSha) { Fail "$url served wrong bytes (got=$h expected=$expectedSha)" }
     Write-Host "OK:   verified $label at $url"
 }

@@ -161,19 +161,31 @@ function Remove-TempPath([string]$p) {
 }
 
 function Test-PublicAsset([string]$url, [string]$expectedSha, [string]$label) {
-    $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
-    for ($i = 1; $i -le 5; $i++) {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
-            break
-        } catch {
-            if ($i -eq 5) { Fail "$label not downloadable from $url ($($_.Exception.Message))" }
-            Start-Sleep -Seconds 5
+    # A REPLACED asset (manifest.json is replaced on every release) can be
+    # served from GitHub's CDN with its previous bytes for a short while after
+    # the upload (observed 2026-12-04: the re-download right after the upload
+    # returned the old manifest; 20 s later the new one). Wrong bytes are
+    # therefore re-read for a bounded propagation window (12 x 5 s) before the
+    # publish fails; the gate itself is unchanged: only the exact bytes pass.
+    $h = ''
+    for ($round = 1; $round -le 12; $round++) {
+        $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
+        for ($i = 1; $i -le 5; $i++) {
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
+                break
+            } catch {
+                if ($i -eq 5) { Fail "$label not downloadable from $url ($($_.Exception.Message))" }
+                Start-Sleep -Seconds 5
+            }
         }
+        $h = Sha256 $tmp
+        Remove-TempPath $tmp
+        if ($h -eq $expectedSha) { break }
+        Write-Host "--    $label at $url still serves other bytes (round $round of 12); waiting for propagation"
+        Start-Sleep -Seconds 5
     }
-    $h = Sha256 $tmp
-    Remove-TempPath $tmp
     if ($h -ne $expectedSha) { Fail "$url served wrong bytes (got=$h expected=$expectedSha)" }
     Write-Host "OK:   verified $label at $url"
 }
