@@ -33,7 +33,11 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>WIN32;NDEBUG;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <!-- VIRULE_SETUP_WINHTTP_TRANSPORT: the Setup keeps its WinHTTP network
+           path (shared\http_client_winhttp.hpp, the pre-migration helpers
+           verbatim); docs/specs/post-quantum-cryptography.md sections 8-9.
+           The Setup never opts in to third_party\pqc_native. -->
+      <PreprocessorDefinitions>WIN32;NDEBUG;UNICODE;_UNICODE;VIRULE_SETUP_WINHTTP_TRANSPORT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>$(SolutionDir)src;$(SolutionDir)third_party\virule_core\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>

@@ -41,6 +41,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, "..");
@@ -179,7 +180,7 @@ fs.rmSync(SANDBOX, { recursive: true, force: true });
 const ROOT = path.join(SANDBOX, "LocalAppData");
 fs.mkdirSync(path.join(SANDBOX, "Temp"), { recursive: true });
 fs.mkdirSync(ROOT, { recursive: true });
-const sandboxEnv = { ...process.env, LOCALAPPDATA: ROOT, TEMP: path.join(SANDBOX, "Temp"), TMP: path.join(SANDBOX, "Temp") };
+const sandboxEnv = () => ({ ...process.env, LOCALAPPDATA: ROOT, USERPROFILE: sandboxProfile(ROOT), TEMP: path.join(SANDBOX, "Temp"), TMP: path.join(SANDBOX, "Temp") });
 let child = null;
 async function startClient() {
   // The Admin manifest seam points at this server, which has none: an
@@ -187,7 +188,7 @@ async function startClient() {
   // downloading a real package.
   child = spawn(EXE, ["--no-register", `--account-endpoint=${SEAM}`, `--admin-manifest-url=${SEAM}/no-admin-manifest.json`,
     `--self-manifest-url=${SEAM}/no-client-manifest.json`],
-    { env: sandboxEnv, detached: true, stdio: "ignore" });
+    { env: sandboxEnv(), detached: true, stdio: "ignore" });
   for (let i = 0; i < 40 && !(await bridgeUp()); i++) await sleep(250);
 }
 async function stopClient() {
@@ -272,15 +273,23 @@ try {
   const dbTokens = identity.prepare("SELECT token_hash FROM refresh_tokens").all().length;
   check("no bridge answer carries a token or key", !/refresh_token|access_token|seed|private/.test(raw));
   const sessFile = path.join(ROOT, "VIRULE", "client", "account.staging.dat");
-  const devFile = path.join(ROOT, "VIRULE", "security", "account_device.staging.cred");
+  // THE DEVICE KEY FILE (post-quantum spec section 10): a NEW session of a
+  // Client built since ML-DSA DPoP keeps its key in the sidecar device file
+  // account_device_pq.staging.cred; an older Client (or a session saved
+  // before) keeps account_device.staging.cred. Either is this installation's
+  // device key; "deleted" means both are gone.
+  const devFiles = [path.join(ROOT, "VIRULE", "security", "account_device_pq.staging.cred"),
+                    path.join(ROOT, "VIRULE", "security", "account_device.staging.cred")];
+  const anyDevFile = () => devFiles.some((f) => fs.existsSync(f));
+  const devFileNow = () => devFiles.find((f) => fs.existsSync(f)) ?? devFiles[0];
   const sessText = fs.existsSync(sessFile) ? fs.readFileSync(sessFile, "utf8") : "";
   check("the session is stored DPAPI-protected (no clear JSON, no email in clear)",
     sessText.length > 100 && !sessText.includes(EMAIL) && !sessText.includes("refresh") && /^[A-Za-z0-9+/=]+$/.test(sessText));
   check("the device key file holds a public key and a protected blob only",
-    fs.existsSync(devFile) && /"private_blob"/.test(fs.readFileSync(devFile, "utf8")) && !/"seed"/.test(fs.readFileSync(devFile, "utf8")));
+    anyDevFile() && /"private_blob"/.test(fs.readFileSync(devFileNow(), "utf8")) && !/"seed"/.test(fs.readFileSync(devFileNow(), "utf8")));
   check("the service issued one device authorization", identity.prepare("SELECT COUNT(*) n FROM devices WHERE revoked_epoch IS NULL").get().n === 1 && dbTokens === 1);
   const firstJkt = identity.prepare("SELECT dpop_jkt FROM devices ORDER BY created_epoch LIMIT 1").get().dpop_jkt;
-  const firstKeyFile = fs.readFileSync(devFile, "utf8");
+  const firstKeyFile = fs.readFileSync(devFileNow(), "utf8");
 
   // --- persistence across restarts + refresh rotation
   await stopClient();
@@ -304,7 +313,7 @@ try {
   check("signed out, the last account's roles stay remembered (developer + evaluator)",
     s4?.remembered?.developer === true && s4.remembered.evaluator === true, s4?.remembered);
   check("and its local session file is gone", !fs.existsSync(sessFile));
-  check("a service sign-out also deletes the device key (it belonged to that authorization)", !fs.existsSync(devFile));
+  check("a service sign-out also deletes the device key (it belonged to that authorization)", !anyDevFile());
 
   // --- cancel
   await bridge('{"type":"account_sign_in"}');
@@ -421,7 +430,7 @@ try {
     r6.ok.status === 200 && /<html lang="en" class="l">/.test(r6.ok.text) && /You are signed into the VIRULE app/.test(r6.ok.text));
   const liveJkt = identity.prepare("SELECT dpop_jkt FROM devices WHERE revoked_epoch IS NULL").get()?.dpop_jkt;
   check("the new sign-in made a NEW device key: a new file and a different key at the service",
-    fs.existsSync(devFile) && fs.readFileSync(devFile, "utf8") !== firstKeyFile && liveJkt && liveJkt !== firstJkt);
+    anyDevFile() && fs.readFileSync(devFileNow(), "utf8") !== firstKeyFile && liveJkt && liveJkt !== firstJkt);
 
   // --- the account appearance (2026-10-15)
   const prefRow = () => identity.prepare("SELECT appearance, version FROM account_preferences WHERE account_id = ?").get(acctId);
@@ -542,7 +551,7 @@ try {
   const so = JSON.parse(await bridge('{"type":"account_sign_out"}'));
   const s8 = await status();
   check("sign out clears the Client", so.ok === true && s8.signed_in === false && !fs.existsSync(sessFile));
-  check("sign out deletes the device key; the next person to sign in here starts a new one", !fs.existsSync(devFile));
+  check("sign out deletes the device key; the next person to sign in here starts a new one", !anyDevFile());
   check("signed out, no appearance is reported", s8.appearance === undefined, s8);
   check("the QA credential and machine identity are untouched by sign-out (local records stay)",
     fs.existsSync(path.join(ROOT, "VIRULE", "security", "qa_tester.cred")) && fs.existsSync(devPath));

@@ -17,16 +17,37 @@
 // and write the isolated qa_tester_test.cred, so the authoring machine
 // can exercise the client end to end without touching its real identity
 // or the real credential store.
+//
+// THE HYBRID QA PASS (owner answer 3, OWNER RULING 2026-12-03; post-quantum
+// spec I-5 (a), I-5a; shared/qa_hybrid.hpp): after a redemption, at startup
+// and on the scheduled cadence, this Client enrolls its ML-DSA-65 sidecar key
+// once for its existing tester bindings and obtains the hybrid credential of
+// every relationship the service has made hybrid. Silent: the redemption's
+// outcome, copy and timing are unchanged (the pass runs on its own thread).
 
+#include <atomic>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "client/bridge.hpp"
 #include "client/result_card.hpp"
+#include "shared/environment.hpp"
+#include "shared/http_client.hpp"
+#include "shared/lifecycle_intent.hpp"
 #include "shared/logging.hpp"
+#include "shared/machine_identity.hpp"
+#include "shared/machine_pq.hpp"
 #include "shared/paths.hpp"
 #include "shared/qa_credential.hpp"
+#include "shared/qa_hybrid.hpp"
 #include "shared/qa_service.hpp"
+#include "virule/core/launch_policy.hpp"
+#include "virule/core/time.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -90,6 +111,122 @@ inline bool try_last_outcome(const std::string& token, Outcome& out) {
     return true;
 }
 
+// ---- the hybrid QA pass (shared/qa_hybrid.hpp) ----
+
+inline std::filesystem::path hybrid_record_file() {
+    const auto d = paths::client_state_dir();
+    if (d.empty()) return d;
+    return d / (env::kStaging ? L"qa_rollover.staging.json" : L"qa_rollover.json");
+}
+
+// One pass at a time; a second caller waits for the first, then runs (its
+// stores are re-read, so it asks only for what is still missing).
+inline std::mutex& hybrid_pass_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+// A SANDBOXED CLIENT (LOCALAPPDATA redirected = a test harness or the
+// sandboxed real-Desktop run) NEVER ENROLLS and never makes the unprompted
+// pass: the check-in's and custody's rule. PROMPTED (right after its OWN
+// redemption, which already presented this machine to the service, or when a
+// QA build's wrapper asks at first need, hybrid_refresh_now) it asks for the
+// hybrid credential (the service writes nothing for that request), so a
+// sandboxed QA journey reaches the hybrid store too.
+inline void hybrid_pass(bool prompted = false) {
+    const bool sandboxed = paths::environment_redirected();
+    if (sandboxed && !prompted) return;
+    // An uninstall wins: nothing is written under it.
+    if (bridge::g_uninstalling.load() || lifecycle::uninstall_intent_active()) return;
+    std::lock_guard<std::mutex> lock(hybrid_pass_mutex());
+    namespace lp = virule::core::launch_policy;
+    namespace qh = qa_hybrid;
+    std::string host;
+    for (const wchar_t* p = lp::kEmbargoApiHostW; *p; ++p) host += (char)*p;
+    qh::Deps d;
+    d.rollover = !sandboxed;
+    d.record_file = hybrid_record_file();
+    d.machine_key = [] { return machine_identity::public_key_hex(); };
+    d.fingerprint = [] {
+        std::string fpr;
+        return machine_pq::ensure_sidecar(&fpr) == machine_pq::Status::Ok ? fpr : std::string();
+    };
+    d.sign_rollover = [host](const std::string& ts, qh::RolloverProof& out) {
+        machine_pq::Rollover r;
+        if (machine_pq::sign_rollover(host, ts, r) != machine_pq::Status::Ok) return false;
+        out.public_key = r.public_key_hex;
+        out.fingerprint = r.fingerprint;
+        out.mldsa65_public_key = r.mldsa65_public_key;
+        out.ed25519_signature = r.ed25519_signature;
+        out.mldsa65_signature = r.mldsa65_signature;
+        return true;
+    };
+    d.sign_hybrid = [](const std::string& message, qh::HybridSigned& out) {
+        machine_pq::Signed s;
+        if (machine_pq::sign_with_proof([&](const std::string&) { return message; }, s) != machine_pq::Status::Ok) {
+            return false;
+        }
+        out.public_key = s.public_key_hex;
+        out.signature = s.legacy_signature;
+        out.member = s.hybrid_member;
+        return true;
+    };
+    d.post = [](const char* route, const std::string& body) {
+        qh::Reply r;
+        std::wstring path;
+        for (const char* p = route; *p; ++p) path += (wchar_t)*p;
+        (void)http::https_post_json(lp::kEmbargoApiHostW, path.c_str(), body, r.status, r.body);
+        return r;
+    };
+    d.legacy = [] { return qa_credential::load(paths::security_dir()); };
+    d.hybrid = [] { return qa_credential::load_h1(paths::security_dir()); };
+    d.verify_h1 = [](const qa_credential::Entry& e) { return qa_credential::h1_signature_valid(e); };
+    d.store_h1 = [](const qa_credential::Entry& e) { return qa_credential::save_h1(paths::security_dir(), e); };
+    d.timestamp = [] { return virule::core::utc_timestamp_rfc3339(); };
+    d.now = (std::int64_t)time(nullptr);
+    d.log = [](const std::string& t) { log::client(t); };
+    (void)qh::run(d);
+}
+
+inline void hybrid_pass_async(bool prompted = false) {
+    std::thread([prompted] { hybrid_pass(prompted); }).detach();
+}
+
+// THE HYBRID CREDENTIAL AT FIRST NEED (the orchestrator's M3, 2026-12-03):
+// a QA build from an updated Desktop reads only qa_tester_h1.cred, so an
+// existing tester whose relationship has just become hybrid would see no QA
+// panel until the next scheduled pass (up to six hours). The build's wrapper,
+// finding no hybrid credential held here but a legacy one, asks this Client
+// once over the local bridge ({"type":"qa_hybrid_refresh"}, LOCAL ONLY; v2_mvp
+// wrapper_runtime local_client_bridge qa_hybrid_refresh) and reads the store
+// again. The pass runs NOW (the one-time rollover and the hybrid credential
+// requests), bounded: the answer goes after it ends or after `bound_ms`,
+// whichever is first (the pass itself keeps running and its credential is
+// there for the next launch). At most one prompted pass a minute, so a build
+// launched again and again repeats no network round trip. No UI.
+inline std::atomic<unsigned long long>& hybrid_refresh_tick() {
+    static std::atomic<unsigned long long> t{ 0 };
+    return t;
+}
+
+inline std::string hybrid_refresh_now(unsigned long long bound_ms = 6000) {
+    const unsigned long long now = GetTickCount64();
+    const unsigned long long last = hybrid_refresh_tick().load();
+    if (last != 0 && now - last < 60000) {
+        return "{\"type\":\"qa_hybrid_refresh\",\"done\":false,\"recent\":true}";
+    }
+    hybrid_refresh_tick().store(now);
+    const auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread([done] {
+        hybrid_pass(/*prompted=*/true);
+        done->store(true);
+    }).detach();
+    while (!done->load() && GetTickCount64() - now < bound_ms) Sleep(50);
+    const bool finished = done->load();
+    log::client(std::string("qa: hybrid pass at first need ") + (finished ? "done" : "still running at the bound"));
+    return std::string("{\"type\":\"qa_hybrid_refresh\",\"done\":") + (finished ? "true" : "false") + "}";
+}
+
 // Redeem and write. Pure worker: no UI, no sockets.
 inline Outcome redeem_and_store(const std::string& token) {
     Outcome out;
@@ -130,6 +267,9 @@ inline Outcome redeem_and_store(const std::string& token) {
             out.wire_state = "verified";
             log::client(std::string("qa: credential written (") +
                         (test_mode ? "test mode" : "production") + ")");
+            // The relationship's hybrid credential, when the service has made
+            // it hybrid (shared/qa_hybrid.hpp), on its own thread.
+            if (!test_mode) hybrid_pass_async(/*prompted=*/true);
         } else {
             out.primary = "Something went wrong.";
             out.secondary = "Try again.";

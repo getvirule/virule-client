@@ -16,7 +16,10 @@
 //   1. fetch the approved Admin manifest from virule.app;
 //   2. validate it structurally (version grammar, an HTTPS
 //      github.com/getvirule/virule-overlay-releases/releases/download/ url,
-//      64-hex sha256, bounded size, minimumClientVersion);
+//      64-hex sha256, bounded size, minimumClientVersion), then require
+//      VIRULE's hybrid manifest signature over every field used and a
+//      serial no lower than the highest accepted
+//      (shared/manifest_signature.hpp; post-quantum spec section 7);
 //   3. download the package to staging, streamed, capped at the manifest's
 //      declared size, hashed while downloading;
 //   4. exact size, then exact SHA-256 (the gate that never has a waiver);
@@ -52,8 +55,9 @@
 //
 // BROWSER STATE IS INTENT, NOT AUTHORIZATION - and this operation needs no
 // browser-side authorization because everything installed is gated by the
-// approved manifest hash plus the VIRULE Authenticode identity, exactly the
-// Virule-Setup trust decision. If the browser closes after handing the
+// hybrid-signed approved manifest's hash plus the VIRULE Authenticode
+// identity (the Virule-Setup trust decision, with the manifest itself now
+// signed). If the browser closes after handing the
 // install over, the client finishes on its own and the Admin still opens.
 
 #include <atomic>
@@ -76,6 +80,7 @@
 #include "shared/logging.hpp"
 #include "shared/machine_identity.hpp"
 #include "shared/manifest_request.hpp"
+#include "shared/manifest_signature.hpp"
 #include "shared/paths.hpp"
 #include "shared/update_health.hpp"
 #include "shared/usage_checkin.hpp"
@@ -135,8 +140,8 @@ constexpr bool kRequireAuthenticode = env::kRequireAuthenticode;
 // ONLY the Authenticode gates (a test sandbox has no signed Admin
 // binaries), and --admin-manifest-url= points the approved-manifest fetch
 // at a local server, relaxing ONLY the host and the package-repository
-// pin. Grammar, exact size and the exact-hash gate hold exactly as in
-// production. Both are inert in a normal install (never set by anything
+// pin. Grammar, exact size, the exact-hash gate and the manifest's hybrid
+// signature and serial hold exactly as in production. Both are inert in a normal install (never set by anything
 // but an explicit command line, and honored only in a staging build or a
 // sandboxed run: shared/dev_seams.hpp, audit L-24).
 inline bool g_dev_unsigned = false;
@@ -1132,7 +1137,7 @@ inline bool fetch_manifest(Manifest& out, std::string& why, bool scheduled = fal
     } else {
         u.secure = true;
         u.host = kManifestHost;
-        u.port = INTERNET_DEFAULT_HTTPS_PORT;
+        u.port = 443; // WinHTTP's INTERNET_DEFAULT_HTTPS_PORT (no WinHTTP header here since libcurl)
         u.path = kManifestPath;
     }
     // The check-in must never cost the update check anything: a spool or
@@ -1196,8 +1201,28 @@ inline bool fetch_manifest(Manifest& out, std::string& why, bool scheduled = fal
     out.minimum_client.clear();
     out.client_too_old = false;
     std::string minimum;
-    if (json_scan::find_string_in(body, 0, body.size(), "minimumClientVersion",
-                                  minimum)) {
+    const bool has_minimum = json_scan::find_string_in(body, 0, body.size(), "minimumClientVersion", minimum);
+    // (The signed message names each field exactly as served:
+    // manifest_signature admin_fields_as_read, the same scanner as above.)
+    // THE SIGNED MANIFEST (VIRULE/docs/specs/post-quantum-cryptography.md
+    // section 7; shared/manifest_signature.hpp): every field read above is
+    // inside the hybrid-signed message, the serial is never lower than the
+    // highest this Client accepted, and a refusal is this function's
+    // ordinary failure. The --admin-manifest-url seam does not relax it.
+    {
+        namespace ms = manifest_signature;
+        const ms::AdminFields f = ms::admin_fields_as_read(body, out.withdrawn);
+        const ms::Outcome signed_by = ms::accept_manifest(ms::Kind::Admin, ms::serial_file(ms::Kind::Admin), body,
+                                                          ms::admin_rest(f));
+        if (!signed_by.accepted) {
+            why = signed_by.why;
+            return false;
+        }
+        if (!signed_by.floor_saved) {
+            log::client("admin: the accepted manifest serial could not be recorded");
+        }
+    }
+    if (has_minimum) {
         long long need[3] = {};
         if (parse_version_triple(minimum, need)) {
             out.minimum_client = minimum;
@@ -1745,10 +1770,11 @@ inline std::string run_pipeline(bool shortcut, bool was_installed) {
     }
     log::client("admin: manifest version=" + manifest.version +
                 " size=" + std::to_string(manifest.size) +
-                " sha256=" + manifest.sha256);
+                " sha256=" + manifest.sha256 + http::tls_note());
 
-    // Parse the package url (production: an https github.com asset, WinHTTP
-    // follows the CDN redirect; the dev seam may point at a local server).
+    // Parse the package url (production: an https github.com asset, the
+    // transport follows the CDN redirect under WinHTTP's policy; the dev
+    // seam may point at a local server).
     http::Url package_url;
     {
         std::wstring wurl(manifest.url.begin(), manifest.url.end());
@@ -1809,7 +1835,8 @@ inline std::string run_pipeline(bool shortcut, bool was_installed) {
         if (g_cancel.load()) {
             log::client("admin: package download aborted (uninstall in progress)");
         } else {
-            log::client("admin: package download failed, status=" + std::to_string(status));
+            log::client("admin: package download failed, status=" + std::to_string(status) +
+                        http::tls_note());
         }
         cleanup_staging();
         broadcast_result("failed", "");

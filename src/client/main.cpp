@@ -79,12 +79,15 @@
 #include "shared/lifecycle_intent.hpp"
 #include "shared/logging.hpp"
 #include "shared/login_start.hpp"
+#include "shared/machine_pq.hpp"
 #include "shared/machine_proof.hpp"
 #include "shared/paths.hpp"
 #include "shared/protocol_reg.hpp"
 #include "shared/residency.hpp"
 #include "shared/uninstall.hpp"
 #include "shared/version.h"
+#include "shared/hybrid_table.hpp"
+#include "virule/core/pqc/hybrid_keys.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -182,6 +185,33 @@ struct AccountTransferService final : vclient::transfers::Service {
         const std::string ts = vclient::transfers::utc_now();
         const std::string sig = vclient::machine_identity::sign_hex(mp::bind_message(role, host, device, key, ts));
         return sig.size() == 128 ? mp::bind_body(key, ts, sig) : std::string();
+    }
+    // THE HYBRID BIND (post-quantum spec I-4, W1; transfers.hpp
+    // ensure_hybrid_chain): the same binding proof plus `hybrid_proof` by
+    // this computer's Ed25519 key AND its ML-DSA-65 sidecar key, from one
+    // load of the credential ("" when the sidecar cannot be had now).
+    std::string machine_bind_body_hybrid(const std::string& role) override {
+        namespace mp = vclient::machine_proof;
+        std::string host, device;
+        if (!vclient::account::machine_proof_context(host, device)) return "";
+        const std::string ts = vclient::transfers::utc_now();
+        vclient::machine_pq::Signed s;
+        const auto st = vclient::machine_pq::sign_with_proof(
+            [&](const std::string& key) { return mp::bind_message(role, host, device, key, ts); }, s);
+        if (st != vclient::machine_pq::Status::Ok || s.legacy_signature.size() != 128) return "";
+        std::string body = mp::bind_body(s.public_key_hex, ts, s.legacy_signature);
+        body.pop_back();
+        return body + "," + s.hybrid_member + "}";
+    }
+    std::string machine_fingerprint() override {
+        std::string fpr;
+        return vclient::machine_pq::ensure_sidecar(&fpr) == vclient::machine_pq::Status::Ok ? fpr : std::string();
+    }
+    // VIRULE's hybrid evaluation documents verify under THIS build's own
+    // `eval` key (virule/core/pqc/hybrid_keys.hpp), both signatures required.
+    bool eval_h1_valid(const std::string& message, const std::string& token) override {
+        namespace pqc = virule::core::pqc;
+        return vclient::hybrid_table::verify(pqc::Purpose::Eval, message, token) == pqc::HybridResult::Valid;
     }
     // Prove this computer's machine key for `role`.
     bool bind_machine(const std::string& role) {
@@ -1200,6 +1230,10 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
     callbacks.assignment_open_take = []() {
         return vclient::assignment_open::take_json(vclient::assignment_open::intent().take(GetTickCount64()));
     };
+    // THE HYBRID QA CREDENTIAL AT FIRST NEED (client/qa_flow.hpp
+    // hybrid_refresh_now): a QA build's wrapper asks; the pass runs now,
+    // bounded to six seconds.
+    callbacks.on_qa_hybrid_refresh = []() { return vclient::qa_flow::hybrid_refresh_now(); };
     callbacks.on_admin_open = []() {
         // ONE update transaction: an open that arrives while the
         // install/update operation runs JOINS it (the operation relaunches
@@ -1350,7 +1384,13 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
                     vclient::admin_install::kUpdateCheckFreshMs, true);
                 vclient::self_update::refresh_check(
                     vclient::self_update::kCheckFreshMs);
+                // THE HYBRID QA PASS (client/qa_flow.hpp, shared/qa_hybrid.hpp;
+                // owner answer 3, 2026-12-03) rides the same quiet cadence:
+                // the one-time rollover and the hybrid tester credentials,
+                // on its own thread, silent.
+                vclient::qa_flow::hybrid_pass_async();
                 ULONGLONG last_inbox = GetTickCount64();
+                ULONGLONG last_qa = GetTickCount64();
                 for (;;) {
                     Sleep(60000);
                     vclient::admin_install::refresh_update_check(
@@ -1362,6 +1402,10 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
                     if (GetTickCount64() - last_inbox >= vclient::admin_install::kUpdateCheckPeriodMs) {
                         last_inbox = GetTickCount64();
                         if (g_inbox_wake) SetEvent(g_inbox_wake);
+                    }
+                    if (GetTickCount64() - last_qa >= vclient::admin_install::kUpdateCheckPeriodMs) {
+                        last_qa = GetTickCount64();
+                        vclient::qa_flow::hybrid_pass_async();
                     }
                 }
             },

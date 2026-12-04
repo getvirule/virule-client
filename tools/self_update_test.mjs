@@ -6,7 +6,8 @@
 // gate always holds; --dev-unsigned (where used) waives only signatures,
 // exactly Virule-Setup's seam.
 //
-//   pre-suite (node tools/self_update_test.mjs pre):
+//   pre-suite (node tools/self_update_test.mjs pre [--skip=F]; --skip=F leaves
+//   out F, the one scenario that sets the REAL uninstall latch):
 //     A  startup check never blocks the bridge (dead manifest host)
 //     B  installed == approved: no download, no restart
 //     E  busy client defers the swap (QA activity holds the safe point)
@@ -17,6 +18,11 @@
 //   swap-suite (node tools/self_update_test.mjs swap --old=<exe> --new=<exe> --newver=<v>):
 //     C  real self-update: old serving -> stage -> helper swap -> new serving
 //     D  a connected page rides through the swap inside the 5s hysteresis
+//
+// SIGNED MANIFESTS (post-quantum spec section 7): the served manifest is
+// signed by the throwaway TEST key (tools/pqc_test_sign.mjs) and the client
+// under test is the NON-SHIPPING PQC TEST BUILD (tests\pqc_test_build\build.ps1;
+// --exe=<path> for another build carrying the same test table).
 //
 // NOTE: test F toggles the REAL HKCU uninstall-intent latch for a few
 // seconds (the latch is a registry contract and cannot be sandboxed); it
@@ -30,9 +36,13 @@ import path from "node:path";
 import os from "node:os";
 import { spawn, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
+import { TEST_CLIENT, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const BUILD_EXE = path.join(repo, "build", "Release", "x64", "virule-client.exe");
+const exeArgSU = process.argv.find((a) => a.startsWith("--exe="));
+requireTestBuild();
+const BUILD_EXE = exeArgSU ? path.resolve(exeArgSU.slice(6)) : TEST_CLIENT;
 const SANDBOX = path.join(os.tmpdir(), "virule-self-update-test-sandbox");
 const PORT = 47612;
 
@@ -42,6 +52,10 @@ const argOf = (name) => {
   const a = args.find((x) => x.startsWith(`--${name}=`));
   return a ? a.slice(name.length + 3) : null;
 };
+// --skip=F[,...]: pre-suite scenarios not to run (default: every one). F sets
+// the REAL HKCU uninstall latch, which the machine's own VIRULE Service reads
+// (it stands down), so a run on a machine with a production install skips it.
+const SKIP = new Set((argOf("skip") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean));
 
 let pass = 0;
 let fail = 0;
@@ -82,7 +96,12 @@ function parseFrames(buf) {
   return [messages, buf.slice(i)];
 }
 
-function connect({ origin = "https://virule.app", timeoutMs = 8000 } = {}) {
+// A PAGE connects from the site origin of the client under test: the PQC
+// test flavor is a STAGING build, which answers the staging site and never
+// https://virule.app (shared/environment.hpp origin_allowed); the production
+// origin made every page connection time out at its upgrade (2026-12-04).
+const PAGE_ORIGIN = "https://virule-api-staging.heath-michaels9441.workers.dev";
+function connect({ origin = PAGE_ORIGIN, timeoutMs = 8000 } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(PORT, "127.0.0.1", () => {
       const headers = [
@@ -197,7 +216,7 @@ const LOG_FILE = path.join(ROOT, "VIRULE", "client", "logs", "virule-client.log"
 function sandboxEnv() {
   const temp = path.join(ROOT, "temp");
   fs.mkdirSync(temp, { recursive: true });
-  return { ...process.env, LOCALAPPDATA: ROOT, TEMP: temp, TMP: temp };
+  return { ...process.env, LOCALAPPDATA: ROOT, USERPROFILE: sandboxProfile(ROOT), TEMP: temp, TMP: temp };
 }
 
 async function resetSandbox(clientExe) {
@@ -267,7 +286,8 @@ let downloadCount = 0;
 
 function manifestJson() {
   const sha = crypto.createHash("sha256").update(served.payload).digest("hex");
-  return `{"version":"${served.version}","url":"http://127.0.0.1:${serverPort}/client.exe","sha256":"${sha}","size":${served.payload.length}}`;
+  return signedFor("client", { version: served.version, url: `http://127.0.0.1:${serverPort}/client.exe`, sha256: sha,
+    size: served.payload.length });
 }
 
 function startServer() {
@@ -298,7 +318,9 @@ const manifestArg = () => `--self-manifest-url=http://127.0.0.1:${serverPort}/ma
 // ---- uninstall latch (registry; real HKCU, restored in finally) ----
 
 const LATCH_KEY = "HKCU\\Software\\VIRULE\\Lifecycle";
+let latchTouched = false; // only a run that set the latch ever clears it
 function setLatch() {
+  latchTouched = true;
   execSync(`reg add "${LATCH_KEY}" /v UninstallInProgress /t REG_DWORD /d 1 /f`, { stdio: "ignore" });
 }
 function clearLatch() {
@@ -365,12 +387,16 @@ async function preSuite() {
   }
 
   // E. busy client defers the swap.
+  // E, F and G serve an UPGRADE (9.9.x): the self-update never downgrades
+  // (src/client/self_update.hpp), and the 0.7.9x these scenarios were written
+  // with (client 0.7.0) became a downgrade once the client passed 0.7.99, so
+  // nothing staged and E and G failed (found 2026-12-04).
   console.log("E. busy client defers the actual swap (staging is fine)");
   await resetSandbox(BUILD_EXE);
   {
     // The manifest answer is delayed so the busy state below is always in
     // place before staging can complete (no race with the swap monitor).
-    served = { version: "0.7.99", payload: fs.readFileSync(BUILD_EXE), delayMs: 6000 };
+    served = { version: "9.9.8", payload: fs.readFileSync(BUILD_EXE), delayMs: 6000 };
     check("client starts", await startSandboxClient([manifestArg(), "--dev-unsigned"]));
     // Make it busy FIRST: a page-driven QA redemption stamps qa activity,
     // which holds the safe point for 120s.
@@ -391,11 +417,14 @@ async function preSuite() {
   }
 
   // F. explicit uninstall wins over a staged update.
+  if (SKIP.has("F")) {
+    console.log("F. SKIPPED (--skip=F): it sets the real HKCU uninstall latch");
+  } else {
   console.log("F. uninstall latch discards the staged update");
   await resetSandbox(BUILD_EXE);
   const latchBefore = latchWasSet();
   try {
-    served = { version: "0.7.99", payload: fs.readFileSync(BUILD_EXE), delayMs: 6000 };
+    served = { version: "9.9.8", payload: fs.readFileSync(BUILD_EXE), delayMs: 6000 };
     check("client starts", await startSandboxClient([manifestArg(), "--dev-unsigned"]));
     const page = await connect();
     await page.next(1500);
@@ -415,6 +444,7 @@ async function preSuite() {
   } finally {
     if (!latchBefore) clearLatch();
   }
+  }
 
   // G. swap failure: the live exe is locked; known-good client restored.
   console.log("G. swap failure restores the known-good client, no loop");
@@ -422,7 +452,7 @@ async function preSuite() {
   {
     // Delayed manifest: the lock below is guaranteed to be held before
     // staging can complete and the swap can start.
-    served = { version: "0.7.98", payload: fs.readFileSync(BUILD_EXE), delayMs: 5000 };
+    served = { version: "9.9.7", payload: fs.readFileSync(BUILD_EXE), delayMs: 5000 };
     check("client starts", await startSandboxClient([manifestArg(), "--dev-unsigned"]));
     // Hold a read-share-only handle on the live exe: rename (DELETE) is
     // blocked, execution (read) still works.
@@ -556,6 +586,6 @@ async function main() {
 
 main().catch((e) => {
   console.error("harness error:", e);
-  clearLatch();
+  if (latchTouched) clearLatch();
   process.exit(2);
 });

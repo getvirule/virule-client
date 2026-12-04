@@ -11,10 +11,19 @@
   With VIRULE_ENV unset (every normal and every release build) the leaf is
   EMPTY and every output path is character-for-character what it was before
   this file existed.
+
+  THE PQC TEST FLAVOR (/p:VIRULE_PQC_TEST=1, only with VIRULE_ENV=Staging;
+  tests\pqc_test_build\build.ps1): a NON-SHIPPING build whose hybrid key
+  table is a throwaway TEST table (src\shared\hybrid_table.hpp), written to
+  its own `pqc-test\` leaf, which no release engine, packager or publisher
+  reads (they read only the production leaf and `staging\`), and refused by
+  every publisher besides (its kTestKeysMarker). Directory.Build.targets
+  refuses the flag without Staging and for the Setup.
 -->
 <Project>
   <PropertyGroup>
     <ViruleOutLeaf></ViruleOutLeaf>
     <ViruleOutLeaf Condition="'$(VIRULE_ENV)' == 'Staging'">staging\</ViruleOutLeaf>
+    <ViruleOutLeaf Condition="'$(VIRULE_ENV)' == 'Staging' And '$(VIRULE_PQC_TEST)' == '1'">pqc-test\</ViruleOutLeaf>
   </PropertyGroup>
 </Project>

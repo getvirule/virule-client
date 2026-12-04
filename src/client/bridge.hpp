@@ -94,6 +94,10 @@
 //                                                      Admin like admin_open)
 //                    {"type":"assignment_open_take"}   (2026-10-22: the Admin host takes the
 //                                                      intent, once)
+//                    {"type":"qa_hybrid_refresh"}      (2026-12-03: a QA build's wrapper with no
+//                                                      hybrid tester credential held here; the
+//                                                      Client's hybrid QA pass runs now, bounded;
+//                                                      answers {"type":"qa_hybrid_refresh","done"})
 //                    {"type":"admin_update_check"}     (Admin Settings query)
 //                    {"type":"update_health"}          (Admin notice query)
 //                    {"type":"evidence_status","assignment_id":"<32 hex>"}
@@ -254,6 +258,10 @@ struct Callbacks {
     // The Admin host taking the open intent: the assignment id, or "" (the
     // intent is cleared either way).
     std::function<std::string()> assignment_open_take;
+    // A QA build's wrapper found no hybrid tester credential held here
+    // (post-quantum spec I-5a; client/qa_flow.hpp hybrid_refresh_now, LOCAL
+    // ONLY): run the hybrid QA pass now, bounded; answers the reply JSON.
+    std::function<std::string()> on_qa_hybrid_refresh;
     // The Admin status block embedded in every status answer
     // ({"installed","version","running"}), or empty = "null".
     std::function<std::string()> admin_status_json;
@@ -857,6 +865,14 @@ inline void handle_client(SOCKET client) {
                                    : "{\"type\":\"error\"}")) {
                 return;
             }
+        } else if (type == "qa_hybrid_refresh" && !is_page) {
+            // THE HYBRID QA CREDENTIAL AT FIRST NEED (local only: a QA
+            // build's wrapper; never a page). It only runs the Client's own
+            // hybrid QA pass now (client/qa_flow.hpp hybrid_refresh_now):
+            // nothing a caller sends changes what the pass asks for.
+            const std::string answer = g_callbacks.on_qa_hybrid_refresh
+                ? g_callbacks.on_qa_hybrid_refresh() : std::string();
+            if (!reply(0x1, answer.empty() ? "{\"type\":\"error\"}" : answer)) return;
         } else if (type == "assignment_open_take" && !is_page) {
             // The Admin host, once it is up: which assignment to show.
             const std::string answer = g_callbacks.assignment_open_take

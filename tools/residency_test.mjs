@@ -37,7 +37,18 @@
 //   16 full uninstall -> both binaries gone, the service stood down
 //   17 install / repair -> both managed artifacts restored
 //
-// Run: node tools/residency_test.mjs   (Release x64 builds must exist)
+//
+// SIGNED MANIFESTS (post-quantum spec section 7): every manifest served here
+// is signed by the throwaway TEST key (tools/pqc_test_sign.mjs over
+// v2_mvp/helpers/hybrid_sign.mjs --key/--registry/--test-urls loopback), and
+// the client under test is the NON-SHIPPING PQC TEST BUILD whose table is
+// that key's (tests\pqc_test_build\build.ps1, build\Release\x64\pqc-test\).
+// A build from this source refuses an unsigned manifest, so another build
+// can only be pointed at with --exe= when it carries the same test table.
+// The Setup scenarios still run build\Release\x64\Virule-Setup.exe (the
+// Setup reads the same manifest and ignores the two appended members).
+//
+// Run: node tools/residency_test.mjs   (the PQC test build and a Release x64 Setup must exist)
 
 import net from "node:net";
 import http from "node:http";
@@ -47,11 +58,14 @@ import path from "node:path";
 import os from "node:os";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
+import { TEST_CLIENT, TEST_SERVICE, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILD = path.join(repo, "build", "Release", "x64");
-const BUILD_CLIENT = path.join(BUILD, "virule-client.exe");
-const BUILD_SERVICE = path.join(BUILD, "ViruleService.exe");
+requireTestBuild();
+const BUILD_CLIENT = TEST_CLIENT;
+const BUILD_SERVICE = TEST_SERVICE;
 const BUILD_SETUP = path.join(BUILD, "Virule-Setup.exe");
 const SANDBOX = path.join(os.tmpdir(), "virule-residency-test-sandbox");
 const ROOT = path.join(SANDBOX, "root");
@@ -183,7 +197,7 @@ async function bridgeVersion() {
 function sandboxEnv() {
   const temp = path.join(ROOT, "temp");
   fs.mkdirSync(temp, { recursive: true });
-  return { ...process.env, LOCALAPPDATA: ROOT, TEMP: temp, TMP: temp };
+  return { ...process.env, LOCALAPPDATA: ROOT, USERPROFILE: sandboxProfile(ROOT), TEMP: temp, TMP: temp };
 }
 
 let manifestUrl = "";
@@ -251,16 +265,21 @@ function startServer() {
 }
 function serveRelease(base, { version, client, service }) {
   served.files = {};
-  let m = `{"version":"${version}"`;
+  const m = { version };
   if (client) {
     served.files["virule-client.exe"] = client;
-    m += `,"url":"${base}/virule-client.exe","sha256":"${crypto.createHash("sha256").update(client).digest("hex")}","size":${client.length}`;
+    m.url = `${base}/virule-client.exe`;
+    m.sha256 = crypto.createHash("sha256").update(client).digest("hex");
+    m.size = client.length;
   }
   if (service) {
     served.files["ViruleService.exe"] = service;
-    m += `,"service_url":"${base}/ViruleService.exe","service_sha256":"${crypto.createHash("sha256").update(service).digest("hex")}","service_size":${service.length}`;
+    m.service_url = `${base}/ViruleService.exe`;
+    m.service_sha256 = crypto.createHash("sha256").update(service).digest("hex");
+    m.service_size = service.length;
   }
-  served.manifest = m + "}";
+  // Signed by the test key: a new publication whenever it changes.
+  served.manifest = signedFor("client", m);
 }
 
 // Close any lingering native lifecycle card the sandboxed processes showed.

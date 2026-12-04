@@ -197,8 +197,13 @@ try {
   await page.waitForTimeout(600);
   check("the website, on an OS-LIGHT browser, now wears the account's Dark with no new sign-in",
     (await page.evaluate(() => document.documentElement.getAttribute("data-theme"))) === "dark");
-  const devKey = path.join(ROOT, "VIRULE", "security", "account_device.staging.cred");
-  check("the device key exists while signed in", fs.existsSync(devKey));
+  // The device key file: account_device_pq.staging.cred for a new session of
+  // a Client built since ML-DSA DPoP (post-quantum spec section 10),
+  // account_device.staging.cred for an older Client. Either is the key.
+  const devKeys = [path.join(ROOT, "VIRULE", "security", "account_device_pq.staging.cred"),
+                   path.join(ROOT, "VIRULE", "security", "account_device.staging.cred")];
+  const anyDevKey = () => devKeys.some((f) => fs.existsSync(f));
+  check("the device key exists while signed in", anyDevKey());
 
   // Account Settings from the app, live: a SIGNED-OUT browser gets one
   // click naming the app's account; the browser already signed in to it
@@ -228,7 +233,7 @@ try {
   check("sign out clears the Client", so.ok === true && s4.signed_in === false && !fs.existsSync(sess), s4);
   const dev = d1(`SELECT d.revoked_reason FROM devices d JOIN accounts a ON a.id = d.account_id WHERE a.email_norm = ${lit(email)}`);
   check("and revokes the computer at the live service", dev.length === 1 && dev[0].revoked_reason === "signout", dev);
-  check("sign out deletes the device key", !fs.existsSync(devKey));
+  check("sign out deletes the device key", !anyDevKey());
   await page.reload();
   await page.waitForSelector("h1.acct-title:text-is('Your account')");
   check("the website no longer lists it", await page.locator("text=No computers are signed in").isVisible());

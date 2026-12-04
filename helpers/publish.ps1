@@ -37,12 +37,45 @@
 # Setup independently enforces manifest SHA-256 + Authenticode + the VIRULE
 # signer identity on what it downloads.
 #
+# THE MANIFEST IS HYBRID-SIGNED (owner brief 2026-12-03 item 10; VIRULE
+# docs/specs/post-quantum-cryptography.md sections 7, 12 and 14 W5). After the
+# existing members, manifest.json carries "serial":N and "signature":"vh1..."
+# made by VIRULE\v2_mvp\helpers\hybrid_sign.mjs with the PRODUCTION manifest
+# key p-manifest-1 (custody VIRULE_SECURITY\pqc-production\, read by that tool
+# only, never printed; the tool verifies its output against the public
+# registry before anything is written). serial = max(now, the higher of the
+# 'latest' manifest's and this tag's manifest's serial + 1); a manifest that
+# cannot be read refuses (absent or unsigned = 0). This publisher never writes
+# an unsigned manifest: a refused signature stops it before any upload. A
+# Client or Desktop built from that source refuses an unsigned, wrongly signed
+# or lower-serial manifest; the permanent Setups and older Clients read the
+# same members as before. -Validate proves the key (a probe; no manifest
+# signature is minted). The coupling gates (production readiness, the signed
+# live Admin manifest) are release_promote.ps1's, before this runs.
+#
+# -ResignLive: THE LIVE POINTER, SIGNED IN PLACE (spec section 12, the
+# production order Worker -> live pointers -> Client -> Desktop; what
+# release_promote.ps1's [pointers] step runs before a Desktop built from the
+# hybrid source ships while the live Client manifest is unsigned). Nothing is
+# built, signed with Authenticode or uploaded but manifest.json: the manifest
+# the 'latest' pointer serves must be unsigned, byte for byte this
+# publisher's own form and the same bytes as its own tag's manifest.json; the
+# client and service it names are downloaded and must match its size and
+# SHA-256 pins and carry the VIRULE signature; then the SAME bytes plus
+# "serial" and "signature" (p-manifest-1) replace manifest.json on that tag,
+# and the tag asset and the 'latest' pointer are re-read and verified. An
+# already verified manifest is left alone; one carrying a signature that does
+# not verify is refused. -Validate runs the checks and the key probe and
+# uploads nothing.
+#
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File helpers\publish.ps1            # publish
 #   powershell -ExecutionPolicy Bypass -File helpers\publish.ps1 -Validate  # checks only
+#   powershell -ExecutionPolicy Bypass -File helpers\publish.ps1 -ResignLive [-Validate]
 
 param(
-    [switch]$Validate
+    [switch]$Validate,
+    [switch]$ResignLive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,9 +93,24 @@ $stageDir  = Join-Path $repo 'build\publish'
 function Fail([string]$msg) { throw "PUBLISH FAILED: $msg" }
 
 . (Join-Path $PSScriptRoot 'canonical_setup.ps1')
+# The one hybrid manifest signer (VIRULE\v2_mvp\helpers).
+$hybridHelpers = Join-Path (Split-Path -Parent $repo) 'v2_mvp\helpers\hybrid_manifest.ps1'
+if (-not (Test-Path -LiteralPath $hybridHelpers)) { Fail "missing $hybridHelpers (the hybrid manifest signer)" }
+. $hybridHelpers
 
 function Require-Signed([string]$path, [string]$label) {
     if (-not (Test-Path $path)) { Fail "$label missing: $path" }
+    # THE PQC TEST FLAVOR NEVER SHIPS (tests\pqc_test_build; src\shared\
+    # hybrid_table.hpp): its throwaway test key table carries this marker (a
+    # production build cannot even compile it, VIRULE_ENV_STAGING only).
+    $marker = [Text.Encoding]::ASCII.GetBytes('VIRULE-PQC-TEST-HYBRID-KEYS-NEVER-RELEASE')
+    $bytes = [IO.File]::ReadAllBytes($path)
+    for ($i = 0; $i -le $bytes.Length - $marker.Length; $i++) {
+        if ($bytes[$i] -ne $marker[0]) { continue }
+        $hit = $true
+        for ($j = 1; $j -lt $marker.Length; $j++) { if ($bytes[$i + $j] -ne $marker[$j]) { $hit = $false; break } }
+        if ($hit) { Fail "$label is the PQC TEST build (throwaway test hybrid keys). It is never published." }
+    }
     $sig = Get-AuthenticodeSignature $path
     if ($sig.Status -ne 'Valid') { Fail "$label is not validly signed (status: $($sig.Status)). Sign it first; this tool never publishes unsigned binaries." }
     if ($sig.SignerCertificate.Subject -notlike "*$expectedSubject*") {
@@ -136,6 +184,67 @@ function Verify-PublicAsset([string]$url, [string]$expectedSha, [string]$label) 
     Write-Host "OK:   verified $label at $url"
 }
 
+# ---- -ResignLive: the live 'latest' manifest, signed in place ----
+if ($ResignLive) {
+    $pointerUrl = "https://github.com/$ghRepo/releases/latest/download/manifest.json"
+    $live = Get-ManifestBody $pointerUrl -NoBust
+    if (-not $live.Ok) { Fail "the live manifest could not be read: $($live.Error)" }
+    if ($live.NotFound) { Fail "nothing is published at $pointerUrl" }
+    $st = Test-HybridManifestText 'production' 'client' $live.Text
+    if ($st.Status -eq 'verified') {
+        Write-Host ("OK:   the live manifest already verifies ({0}, serial {1}); nothing to re-sign" -f $st.Kid, $st.Serial)
+        Write-Host ("OK:   manifest signed ({0}, serial {1})" -f $st.Kid, $st.Serial)
+        return
+    }
+    if ($st.Status -ne 'unsigned') { Fail "the live manifest is $($st.Status) ($($st.Reason)); it is never re-signed over. Inspect production." }
+    $f = Read-ClientManifestUnsigned $live.Text ("$publicBase/")
+    if (-not $f.Ok) { Fail $f.Error }
+    $liveTag = "v$($f.Version)"
+    if ($f.Url -ne "$publicBase/$liveTag/virule-client.exe") { Fail "the live manifest names $($f.Url), not $liveTag's virule-client.exe" }
+    if ($f.HasService -and $f.ServiceUrl -ne "$publicBase/$liveTag/ViruleService.exe") { Fail "the live manifest names $($f.ServiceUrl), not $liveTag's ViruleService.exe" }
+    $tagUrl = "$publicBase/$liveTag/manifest.json"
+    $tagBody = Get-ManifestBody $tagUrl -NoBust
+    if (-not $tagBody.Ok -or $tagBody.NotFound -or $tagBody.Text -cne $live.Text) { Fail "$tagUrl is not the manifest 'latest' serves; the pointer is not this tag (or GitHub is still moving it)" }
+    Write-Host "OK:   live manifest v$($f.Version) ($liveTag) is unsigned, exactly this publisher's form, and its tag's own manifest.json"
+    $viruleSigner = { param($p) $s = Get-AuthenticodeSignature $p; if ($s.Status -ne 'Valid') { "not validly signed ($($s.Status))" } elseif ($s.SignerCertificate.Subject -notlike "*$expectedSubject*") { "signer is not the VIRULE identity: $($s.SignerCertificate.Subject)" } else { '' } }
+    $p = Test-PinnedAsset $f.Url $f.Sha256 $f.Size $viruleSigner
+    if ($p -ne '') { Fail "the client the live manifest names does not match its pin: $p" }
+    Write-Host "OK:   virule-client.exe matches the live pin (size $($f.Size), sha256 $($f.Sha256.Substring(0, 12))) and carries the VIRULE signature"
+    if ($f.HasService) {
+        $p = Test-PinnedAsset $f.ServiceUrl $f.ServiceSha256 $f.ServiceSize $viruleSigner
+        if ($p -ne '') { Fail "the service the live manifest names does not match its pin: $p" }
+        Write-Host "OK:   ViruleService.exe matches the live pin (size $($f.ServiceSize), sha256 $($f.ServiceSha256.Substring(0, 12))) and carries the VIRULE signature"
+    }
+    if ($Validate) {
+        $kc = Test-HybridSigningKey 'production'
+        if (-not $kc.Ok) { Fail "the production manifest signing key is not usable (hybrid_sign.mjs check-key): $($kc.Out)" }
+        Write-Host "OK:   $($kc.Out)"
+        Write-Host "OK:   VALIDATION PASSED. Would append serial and signature (p-manifest-1) to the live manifest and replace manifest.json on $liveTag; nothing was signed or uploaded." -ForegroundColor Green
+        return
+    }
+    $signedLive = New-HybridSignedManifest 'production' 'client' $live.Text (Get-ManifestSerial $live.Text)
+    if (-not $signedLive.Ok) { Fail ("the live manifest could not be signed; nothing was uploaded: " + $signedLive.Error) }
+    New-Item -ItemType Directory -Force $stageDir | Out-Null
+    $resignPath = Join-Path $stageDir 'manifest.json'
+    [IO.File]::WriteAllText($resignPath, $signedLive.Signed, (New-Object Text.ASCIIEncoding))
+    $resignSha = Sha256 $resignPath
+    $null = Invoke-Gh @('release', 'upload', $liveTag, '-R', $ghRepo, $resignPath, '--clobber')
+    Verify-PublicAsset $tagUrl $resignSha 'manifest.json'
+    $pointerOk = $false
+    for ($attempt = 1; $attempt -le 12 -and -not $pointerOk; $attempt++) {
+        $pb = Get-ManifestBody $pointerUrl -NoBust
+        if ($pb.Ok -and -not $pb.NotFound -and $pb.Text -ceq $signedLive.Signed) { $pointerOk = $true; break }
+        Write-Host ("--    latest manifest pointer not yet the re-signed manifest (attempt {0}/12); waiting 10 s" -f $attempt)
+        Start-Sleep -Seconds 10
+    }
+    if (-not $pointerOk) { Fail "$pointerUrl never served the re-signed manifest after 12 attempts (the tag asset is re-signed and verified)" }
+    $av = Test-HybridManifestText 'production' 'client' $signedLive.Signed
+    if ($av.Status -ne 'verified' -or $av.Serial -ne $signedLive.Serial) { Fail 'the re-signed manifest does not verify' }
+    Write-Host ("OK:   manifest signed ({0}, serial {1})" -f $signedLive.Kid, $signedLive.Serial)
+    Write-Host "SUCCESS: the live client manifest ($liveTag) is signed in place (client, service and Setup unchanged)." -ForegroundColor Green
+    return
+}
+
 # ---- version (from the client's one version source) ----
 $vline = (Get-Content $versionH) -match 'VIRULE_CLIENT_VERSION_STRING\s+"([^"]+)"'
 if (-not ($vline -and $vline[0] -match '"([^"]+)"')) { Fail "could not read VIRULE_CLIENT_VERSION_STRING from $versionH" }
@@ -174,15 +283,32 @@ $manifestPath = Join-Path $stageDir 'manifest.json'
 $manifestJson = ('{{"version":"{0}","url":"{1}","sha256":"{2}","size":{3},' +
                  '"service_url":"{4}","service_sha256":"{5}","service_size":{6}}}') -f `
     $version, $clientUrl, $clientSha, $clientSize, $serviceUrl, $serviceSha, $serviceSize
-$manifestJson | Out-File -Encoding ascii -NoNewline $manifestPath
-$manifestSha = Sha256 $manifestPath
-Write-Host "OK:   manifest staged: $manifestJson"
 
 if ($Validate) {
+    $kc = Test-HybridSigningKey 'production'
+    if (-not $kc.Ok) { Fail "the production manifest signing key is not usable (hybrid_sign.mjs check-key): $($kc.Out)" }
+    Write-Host "OK:   $($kc.Out)"
+    Write-Host "OK:   manifest that would be signed (p-manifest-1) and published: $manifestJson"
     Write-Host ''
-    Write-Host 'OK:   VALIDATION PASSED. Nothing was uploaded.' -ForegroundColor Green
+    Write-Host 'OK:   VALIDATION PASSED. Nothing was signed or uploaded.' -ForegroundColor Green
     return
 }
+
+# THE HYBRID SIGNATURE (header): above both the pointer Clients follow and this
+# tag's own manifest (a re-run of the same version), verified against the
+# public registry by the signer before it writes anything.
+$floor = [long]0
+foreach ($u in @("https://github.com/$ghRepo/releases/latest/download/manifest.json", "$publicBase/$tag/manifest.json")) {
+    $ls = Get-LiveManifestSerial $u -NoBust
+    if (-not $ls.Ok) { Fail ("a published manifest's serial could not be read, so the new serial has no floor: " + $ls.Error) }
+    if ($ls.Serial -gt $floor) { $floor = $ls.Serial }
+}
+$signedManifest = New-HybridSignedManifest 'production' 'client' $manifestJson $floor
+if (-not $signedManifest.Ok) { Fail ("the manifest could not be signed; nothing was uploaded: " + $signedManifest.Error) }
+[IO.File]::WriteAllText($manifestPath, $signedManifest.Signed, (New-Object Text.ASCIIEncoding))
+$manifestSha = Sha256 $manifestPath
+Write-Host "OK:   manifest staged: $manifestJson"
+Write-Host ("OK:   manifest signed ({0}, serial {1})" -f $signedManifest.Kid, $signedManifest.Serial)
 
 # ---- the release (created once; publishing to it moves 'latest') ----
 $view = Invoke-Gh @('release', 'view', $tag, '-R', $ghRepo) -AllowFail

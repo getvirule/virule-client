@@ -25,7 +25,17 @@
 //   H. ADMIN REFUSES TO CLOSE during a requested update: truthful
 //      admin_running result, nothing changed, no partial swap.
 //
-// Run: node tools/p2_recovery_test.mjs   (client build must exist)
+//
+// SIGNED MANIFESTS (post-quantum spec section 7): every manifest served here
+// is signed by the throwaway TEST key (tools/pqc_test_sign.mjs over
+// v2_mvp/helpers/hybrid_sign.mjs --key/--registry/--test-urls loopback), and
+// the client under test is the NON-SHIPPING PQC TEST BUILD whose table is
+// that key's (tests\pqc_test_build\build.ps1, build\Release\x64\pqc-test\).
+// A build from this source refuses an unsigned manifest, so another build
+// can only be pointed at with --exe= when it carries the same test table.
+//
+// Run: node tools/p2_recovery_test.mjs [--exe=<virule-client.exe>]
+// (default: the PQC test build)
 
 import net from "node:net";
 import crypto from "node:crypto";
@@ -35,9 +45,13 @@ import http from "node:http";
 import os from "node:os";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
+import { TEST_CLIENT, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CLIENT_EXE = path.join(repo, "build", "Release", "x64", "virule-client.exe");
+const exeArg = process.argv.find((a) => a.startsWith("--exe="));
+requireTestBuild();
+const CLIENT_EXE = exeArg ? path.resolve(exeArg.slice(6)) : TEST_CLIENT;
 const SANDBOX = path.join(os.tmpdir(), "virule-p2-test-sandbox");
 const PORT = 47612;
 
@@ -84,7 +98,13 @@ function parseFrames(buf) {
   return [messages, buf.slice(i)];
 }
 
-function connect({ origin = "https://virule.app", port = PORT, wsPath = "/v1" } = {}) {
+// A PAGE (scenarios S and H) connects from the site origin of the client
+// under test: the PQC test flavor is a STAGING build, which answers the
+// staging site and never https://virule.app (shared/environment.hpp
+// origin_allowed); the production origin was closed before the upgrade
+// (2026-12-04).
+const PAGE_ORIGIN = "https://virule-api-staging.heath-michaels9441.workers.dev";
+function connect({ origin = PAGE_ORIGIN, port = PORT, wsPath = "/v1" } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, "127.0.0.1", () => {
       const headers = [
@@ -180,7 +200,7 @@ async function localAsk(message, answerNeedle, timeoutMs = 8000) {
 function sandboxEnv(root) {
   const temp = path.join(root, "temp");
   fs.mkdirSync(temp, { recursive: true });
-  return { ...process.env, LOCALAPPDATA: root, TEMP: temp, TMP: temp };
+  return { ...process.env, LOCALAPPDATA: root, USERPROFILE: sandboxProfile(root), TEMP: temp, TMP: temp };
 }
 
 let clientProc = null;
@@ -289,6 +309,11 @@ function writeAdminTree(dir, version) {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, "stub-" + rel);
   }
+  // The packaged Outreach provider config every package must carry since
+  // v0.8.4 (admin_install kRequiredFiles), as rollback_pullback_test and
+  // client_requirement_test write it; without it S's package was refused
+  // ("required file missing in package", found 2026-12-04).
+  fs.writeFileSync(path.join(dir, "outreach_providers.json"), "{}");
   fs.writeFileSync(path.join(dir, "installed-release.json"),
     JSON.stringify({ version }));
 }
@@ -322,7 +347,9 @@ let manifestBody = null;
 const manifestServer = http.createServer((req, res) => {
   if (req.url.startsWith("/admin-manifest.json") && manifestBody) {
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify(manifestBody));
+    // The signed Admin manifest carries every member of its kind.
+    const { version, url, sha256, size } = manifestBody;
+    res.end(signedFor("admin", { version, channel: "alpha", url, sha256, size, minimumClientVersion: "" }));
   } else if (req.url.startsWith("/pkg.zip") && manifestServer.pkgBytes) {
     res.end(manifestServer.pkgBytes);
   } else { res.statusCode = 404; res.end(); }

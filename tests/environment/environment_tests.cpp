@@ -83,7 +83,48 @@ static std::wstring forward_seams(std::vector<std::wstring> keep) {
     return vclient::residency::forward_seams((int)argv.size(), argv.data());
 }
 
+// THE GUARD IN A CHILD STARTED WITH A REDIRECTED WORLD (2026-12-03): the
+// shell resolves the known folder from the environment a process STARTS
+// with (setting a variable in this process afterwards changes nothing it
+// answers), so each case runs this executable again with its own block and
+// reads the answer from the exit code: 10 redirected, 11 not.
+static const wchar_t kChildFlag[] = L"--child-environment-redirected";
+static int child_redirected(const std::wstring& local_appdata, const std::wstring& user_profile) {
+    std::wstring block;
+    if (LPWCH envs = GetEnvironmentStringsW()) {
+        for (const wchar_t* e = envs; *e; e += wcslen(e) + 1) {
+            const std::wstring v(e);
+            if (_wcsnicmp(v.c_str(), L"LOCALAPPDATA=", 13) == 0 || _wcsnicmp(v.c_str(), L"USERPROFILE=", 12) == 0) continue;
+            block += v;
+            block.push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(envs);
+    }
+    block += L"LOCALAPPDATA=" + local_appdata;
+    block.push_back(L'\0');
+    block += L"USERPROFILE=" + user_profile;
+    block.push_back(L'\0');
+    block.push_back(L'\0');
+    wchar_t self[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH * 2);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" " + kChildFlag;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT, block.data(), nullptr,
+                        &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
 int main() {
+    if (wcsstr(GetCommandLineW(), kChildFlag)) return vclient::paths::environment_redirected() ? 10 : 11;
     const bool staging = env::kStaging;
     std::printf("build: %s\n", staging ? "STAGING (VIRULE_ENV_STAGING)" : "PRODUCTION");
 
@@ -243,6 +284,24 @@ int main() {
                               L"--admin-manifest-url=http://example.com/a.json" }).empty());
     }
     check("--no-register is never an ignored seam", parse({ L"exe", L"--no-register" }, false).ignored == 0);
+
+    // BOTH VARIABLES REDIRECTED (the fail-open DT reproduced, 2026-12-03): a
+    // harness that also points USERPROFILE at a folder that does not exist
+    // made the shell call fail, and the guard answered "not sandboxed".
+    {
+        wchar_t real_profile[MAX_PATH * 2] = {};
+        GetEnvironmentVariableW(L"USERPROFILE", real_profile, MAX_PATH * 2);
+        const std::wstring absent_profile = sandbox + L"-absent-profile";
+        check("(child) the real world is not redirected (a real install keeps its registration)",
+              child_redirected(real, real_profile) == 11);
+        check("(child) LOCALAPPDATA redirected alone is redirected", child_redirected(sandbox, real_profile) == 10);
+        check("(child) LOCALAPPDATA AND USERPROFILE redirected (a profile that does not exist) is redirected",
+              child_redirected(sandbox, absent_profile) == 10);
+        CreateDirectoryW(sandbox.c_str(), nullptr);
+        check("(child) both redirected, the sandbox LOCALAPPDATA existing, is redirected",
+              child_redirected(sandbox, absent_profile) == 10);
+        RemoveDirectoryW(sandbox.c_str());
+    }
 
     SetEnvironmentVariableW(L"LOCALAPPDATA", saved_n ? saved : nullptr);
 

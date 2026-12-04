@@ -19,9 +19,17 @@
 //   4. a manifest this client satisfies (no minimum, or an older one) is
 //      installed as before: the package IS fetched.
 //
+//
+// SIGNED MANIFESTS (post-quantum spec section 7): every manifest served here
+// is signed by the throwaway TEST key (tools/pqc_test_sign.mjs over
+// v2_mvp/helpers/hybrid_sign.mjs --key/--registry/--test-urls loopback), and
+// the client under test is the NON-SHIPPING PQC TEST BUILD whose table is
+// that key's (tests\pqc_test_build\build.ps1, build\Release\x64\pqc-test\).
+// A build from this source refuses an unsigned manifest, so another build
+// can only be pointed at with --exe= when it carries the same test table.
+//
 // Run: node tools/client_requirement_test.mjs [--exe=<virule-client.exe>]
-// (default: build\Release\x64\virule-client.exe; the staging build at
-// build\Release\x64\staging\virule-client.exe works the same way)
+// (default: build\Release\x64\pqc-test\virule-client.exe, the PQC test build)
 
 import net from "node:net";
 import crypto from "node:crypto";
@@ -31,10 +39,13 @@ import http from "node:http";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
+import { TEST_CLIENT, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const exeArg = process.argv.find((a) => a.startsWith("--exe="));
-const SOURCE_EXE = exeArg ? path.resolve(exeArg.slice(6)) : path.join(repo, "build", "Release", "x64", "virule-client.exe");
+requireTestBuild();
+const SOURCE_EXE = exeArg ? path.resolve(exeArg.slice(6)) : TEST_CLIENT;
 const SANDBOX = path.join(os.tmpdir(), "virule-client-requirement-sandbox");
 const PORT = 47612;
 const MARKER_VERSION = "0.1.1-alpha.1";   // the fake installed Admin: the sandbox guard
@@ -139,7 +150,7 @@ async function localAsk(message, answerNeedle, timeoutMs = 25000) {
 function sandboxEnv(root) {
   const temp = path.join(root, "temp");
   fs.mkdirSync(temp, { recursive: true });
-  return { ...process.env, LOCALAPPDATA: root, TEMP: temp, TMP: temp };
+  return { ...process.env, LOCALAPPDATA: root, USERPROFILE: sandboxProfile(root), TEMP: temp, TMP: temp };
 }
 const INSTALL_DIR = path.join(SANDBOX, "Programs", "VIRULE");
 const CLIENT_EXE = path.join(INSTALL_DIR, "virule-client.exe");
@@ -209,11 +220,12 @@ const server = http.createServer((req, res) => {
   if (req.url.startsWith("/admin-manifest.json")) {
     manifestFetches++;
     const m = { version: "0.1.1-alpha.2", channel: "alpha", url: `http://127.0.0.1:${server.address().port}/package.zip`,
-      sha256: packageSha, size: packageBytes.length };
-    if (minimumClient) m.minimumClientVersion = minimumClient;
+      sha256: packageSha, size: packageBytes.length, minimumClientVersion: minimumClient };
+    // "" = no requirement (a signed manifest always carries the member).
+    const signed = signedFor("admin", m);
     let body = "";
     req.on("data", (c) => { body += c; });
-    req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(m)); });
+    req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(signed); });
     return;
   }
   if (req.url === "/package.zip") { packageFetches++; res.writeHead(200, { "content-type": "application/zip" }); res.end(packageBytes); return; }

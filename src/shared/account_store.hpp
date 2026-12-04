@@ -29,6 +29,26 @@
 // or overwrite a production sign-in (and the services would refuse it
 // anyway: different databases, different relying party).
 //
+// THE ML-DSA-65 DEVICE KEY (post-quantum spec section 10; owner brief
+// 2026-12-03 item 4): every NEW session's device key is ML-DSA-65 (RFC 9449
+// DPoP with RFC 9964 JOSE ML-DSA: header alg "ML-DSA-65", jwk {kty:"AKP",
+// alg:"ML-DSA-65", pub}), held in a SIDECAR device file beside the classical
+// one:
+//
+//   security\account_device_pq.cred  {"version":1,"alg":"ML-DSA-65",
+//                                     "public_key":"<base64url, 1952 bytes>",
+//                                     "private_blob":"<base64 DPAPI of the
+//                                     32-byte seed>"}, entropy
+//                                     `virule-account-device-mldsa65.v1`
+//
+// account_device.cred's format is untouched. Which key a session uses is
+// recorded IN THE SESSION (`device_alg`, account.dat): a session saved
+// before this has none and keeps its Ed25519 key until it ends (RFC 9449
+// defines no key change within a session). A new sign-in's key lives only in
+// memory until the token exchange succeeds, then is written durably BEFORE
+// the session that names it, so a cancelled or failed sign-in never changes
+// the key a live session uses. Every sign-out removes both files.
+//
 // WHY A KEY OF ITS OWN and not dev_machine.cred: the machine identity can
 // legitimately be replaced (the Admin issues its own when it finds a
 // client-created one), which would silently break every authorization
@@ -50,6 +70,8 @@
 #include "shared/machine_identity.hpp"
 #include "shared/paths.hpp"
 #include "virule/core/dev_machine_proof.hpp"
+#include "virule/core/pqc/base64url.hpp"
+#include "virule/core/pqc/openssl_crypto.hpp"
 
 #if defined(_WIN32)
 #include <wincrypt.h>
@@ -62,12 +84,22 @@ namespace vclient::account_store {
 namespace dmp = virule::core::dev_machine::proof;
 
 inline constexpr const char* kDeviceEntropy = "virule-account-device.v1";
+inline constexpr const char* kDevicePqEntropy = "virule-account-device-mldsa65.v1";
 inline constexpr const char* kSessionEntropy = "virule-account-session.v1";
+// The session's device key algorithm (Session::device_alg). "" = a session
+// saved before ML-DSA DPoP: its key is the Ed25519 one.
+inline constexpr const char* kAlgMlDsa65 = "ML-DSA-65";
 
 inline std::filesystem::path device_file() {
     const auto d = paths::security_dir();
     if (d.empty()) return d;
     return d / (env::kStaging ? L"account_device.staging.cred" : L"account_device.cred");
+}
+
+inline std::filesystem::path device_pq_file() {
+    const auto d = paths::security_dir();
+    if (d.empty()) return d;
+    return d / (env::kStaging ? L"account_device_pq.staging.cred" : L"account_device_pq.cred");
 }
 
 inline std::filesystem::path session_file() {
@@ -108,8 +140,10 @@ inline std::string read_all(const std::filesystem::path& p) {
 // ------------------------------------------------------------ device key --
 
 struct DeviceKey {
-    unsigned char seed[32]{};
-    unsigned char pk[32]{};
+    bool mldsa = false;                   // ML-DSA-65 (new sessions) or Ed25519 (sessions made before)
+    unsigned char seed[32]{};             // the Ed25519 seed, or the ML-DSA-65 seed
+    unsigned char pk[32]{};               // Ed25519 only
+    std::vector<unsigned char> mldsa_pub; // ML-DSA-65 only: 1952 bytes
     ~DeviceKey() { dmp::detail::secure_zero(seed, sizeof(seed)); }
 };
 
@@ -139,7 +173,72 @@ inline bool load_device_locked(DeviceKey& key) {
     return dmp::detail::to_hex(key.pk, 32) == pub;
 }
 
-/** Load the device key, creating it on first use. */
+// ---- the ML-DSA-65 device key (new sessions) ----
+
+inline bool load_device_pq_locked(DeviceKey& key) {
+    namespace pqc = virule::core::pqc;
+    const std::string text = read_all(device_pq_file());
+    if (text.empty()) return false;
+    std::string alg, pub, blob_b64;
+    if (!json_scan::find_string_in(text, 0, text.size(), "alg", alg) || alg != kAlgMlDsa65 ||
+        !json_scan::find_string_in(text, 0, text.size(), "public_key", pub) ||
+        !json_scan::find_string_in(text, 0, text.size(), "private_blob", blob_b64)) {
+        return false;
+    }
+    std::vector<unsigned char> recorded;
+    if (!pqc::b64url::decode(pub, recorded, pqc::kMlDsa65PublicKeyBytes)) return false;
+    std::vector<unsigned char> blob;
+    if (!dmp::nacl::b64_decode_strict(blob_b64, blob)) return false;
+    std::string seed;
+    if (!unprotect(blob, kDevicePqEntropy, seed) || seed.size() != 32) {
+        if (!seed.empty()) dmp::detail::secure_zero(seed.data(), seed.size());
+        return false;
+    }
+    std::memcpy(key.seed, seed.data(), 32);
+    dmp::detail::secure_zero(seed.data(), seed.size());
+    std::vector<unsigned char> derived;
+    if (!pqc::mldsa65_public_from_seed(key.seed, derived) || derived != recorded) {
+        dmp::detail::secure_zero(key.seed, sizeof(key.seed));
+        return false;
+    }
+    key.mldsa = true;
+    key.mldsa_pub = std::move(derived);
+    return true;
+}
+
+/** A NEW session's ML-DSA-65 device key, in memory only (persist_device_pq
+ *  writes it once the session it belongs to exists). */
+inline bool new_session_key(DeviceKey& key) {
+    namespace pqc = virule::core::pqc;
+    key.mldsa = true;
+    if (!pqc::os_random(key.seed, sizeof(key.seed))) return false;
+    return pqc::mldsa65_public_from_seed(key.seed, key.mldsa_pub);
+}
+
+/** Write an ML-DSA-65 device key durably (temporary file, then replace) and
+ *  read it back. Caller holds device_mutex(). */
+inline bool persist_device_pq_locked(const DeviceKey& key) {
+    namespace pqc = virule::core::pqc;
+    if (!key.mldsa || key.mldsa_pub.size() != pqc::kMlDsa65PublicKeyBytes) return false;
+    std::string plain(reinterpret_cast<const char*>(key.seed), 32);
+    std::vector<unsigned char> blob;
+    const bool ok = protect(plain, kDevicePqEntropy, blob);
+    dmp::detail::secure_zero(plain.data(), plain.size());
+    if (!ok) return false;
+    const std::string body = std::string("{\"version\":1,\"alg\":\"") + kAlgMlDsa65 + "\",\"public_key\":\"" +
+        pqc::b64url::encode(key.mldsa_pub) + "\",\"private_blob\":\"" +
+        machine_identity::b64_encode(blob.data(), blob.size()) + "\"}\n";
+    if (!machine_identity::write_file_atomic(device_pq_file(), body)) return false;
+    DeviceKey check;
+    return load_device_pq_locked(check) && check.mldsa_pub == key.mldsa_pub;
+}
+
+inline bool persist_device_pq(const DeviceKey& key) {
+    std::lock_guard<std::mutex> lock(device_mutex());
+    return persist_device_pq_locked(key);
+}
+
+/** Load the Ed25519 device key, creating it on first use. */
 inline bool device_key(DeviceKey& key) {
     std::lock_guard<std::mutex> lock(device_mutex());
     if (load_device_locked(key)) return true;
@@ -160,8 +259,34 @@ inline bool device_key(DeviceKey& key) {
     return load_device_locked(check);
 }
 
-/** Remove the device key: every sign-out, and uninstall with data removal. */
+/** The session's device key: ML-DSA-65 when the session names it
+ *  (`mldsa`), else the Ed25519 key of a session made before. Either is
+ *  created on first use when missing (exactly as the Ed25519 key always was:
+ *  a session whose key is gone is then refused at its next refresh and
+ *  signed out). */
+inline bool device_key(DeviceKey& key, bool mldsa) {
+    if (!mldsa) return device_key(key);
+    std::lock_guard<std::mutex> lock(device_mutex());
+    if (load_device_pq_locked(key)) return true;
+    DeviceKey fresh;
+    if (!new_session_key(fresh) || !persist_device_pq_locked(fresh)) return false;
+    log::client("account: device key created");
+    return load_device_pq_locked(key);
+}
+
+/** Remove the device keys (the Ed25519 one and the ML-DSA-65 one): every
+ *  sign-out, and uninstall with data removal. */
 inline void remove_device_key() {
+    std::lock_guard<std::mutex> lock(device_mutex());
+    std::error_code ec;
+    std::filesystem::remove(device_file(), ec);
+    ec.clear();
+    std::filesystem::remove(device_pq_file(), ec);
+}
+
+/** Remove only the Ed25519 device key: a new session made its ML-DSA-65 key,
+ *  so an Ed25519 key left from an earlier one belongs to no session. */
+inline void remove_eddsa_device_key() {
     std::lock_guard<std::mutex> lock(device_mutex());
     std::error_code ec;
     std::filesystem::remove(device_file(), ec);
@@ -261,6 +386,9 @@ struct Session {
     // qa_linked_known is false for a session file written before it was kept.
     std::string qa_linked;
     bool qa_linked_known = false;
+    // The algorithm of THIS session's device key: kAlgMlDsa65 for a session
+    // made by a Client with ML-DSA DPoP, "" for one saved before (Ed25519).
+    std::string device_alg;
 };
 
 inline std::string session_json(const Session& s) {
@@ -277,6 +405,7 @@ inline std::string session_json(const Session& s) {
         "\",\"pending_appearance\":\"" + s.pending_appearance +
         "\",\"account_hint\":\"" + s.account_hint +
         "\",\"qa_linked\":\"" + s.qa_linked +
+        "\",\"device_alg\":\"" + s.device_alg +
         "\",\"qa_linked_known\":" + (s.qa_linked_known ? "1" : "0") +
         ",\"checked\":" + std::to_string(s.checked_epoch) +
         ",\"appearance_version\":" + std::to_string(s.appearance_version) +
@@ -331,6 +460,8 @@ inline bool load_session(Session& s) {
     long long qk = 0;
     if (json_scan::find_string_in(text, 0, text.size(), "qa_linked", out.qa_linked) &&
         json_scan::find_number_in(text, 0, text.size(), "qa_linked_known", qk)) out.qa_linked_known = qk == 1;
+    (void)json_scan::find_string_in(text, 0, text.size(), "device_alg", out.device_alg);
+    if (out.device_alg != kAlgMlDsa65) out.device_alg.clear();
     dmp::detail::secure_zero(text.data(), text.size());
     if (!ok || out.refresh_token.empty()) return false;
     s = std::move(out);

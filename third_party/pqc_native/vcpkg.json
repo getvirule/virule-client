@@ -1,0 +1,14 @@
+{
+  "name": "virule-pqc-native",
+  "version-string": "1",
+  "description": "OpenSSL 3.5 LTS and libcurl (OpenSSL backend), static, /MT. ML-DSA verification and hybrid post-quantum TLS for VIRULE native components. Built by build.ps1; never edited by hand.",
+  "dependencies": [
+    "openssl",
+    { "name": "curl", "default-features": false, "features": [ "openssl" ] }
+  ],
+  "overrides": [
+    { "name": "openssl", "version": "3.5.10" },
+    { "name": "curl", "version": "8.23.0" }
+  ],
+  "builtin-baseline": "693ddcaf46f18fa9db0ace1ff4a1b764630fc626"
+}

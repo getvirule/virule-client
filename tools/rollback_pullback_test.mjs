@@ -13,8 +13,9 @@
 //   A. NO ARBITRARY DOWNGRADE: a lower approved version that does not
 //      withdraw the installed one is no update (admin_update_check, the launch
 //      check), a list naming another version is no update, and a malformed list
-//      is no update while the manifest itself is still accepted (the approved
-//      version is still known);
+//      is no update: since the signed manifests (post-quantum spec section 7)
+//      the MANIFEST ITSELF is refused (its signature covers the list exactly
+//      as the Client reads it; INTENDED, docs/ARCHITECTURE.md);
 //   B. the withdrawn list names the installed version: admin_update_check
 //      claims the update for Settings and for the launch check;
 //   C. a listed version whose package does not hash to the manifest is
@@ -34,8 +35,19 @@
 //      "moot" rule cleared it at every start because alpha.1 < alpha.2), so the
 //      launch check does not re-download at once.
 //
+//   R. A REPLAYED OLDER MANIFEST (a lower serial) is refused: an authorized
+//      rollback is always a NEW manifest with a higher serial (INTENDED,
+//      post-quantum spec section 7).
+//
+// SIGNED MANIFESTS (post-quantum spec section 7): every manifest served here
+// is signed by the throwaway TEST key (tools/pqc_test_sign.mjs over
+// v2_mvp/helpers/hybrid_sign.mjs --key/--registry/--test-urls loopback), and
+// the client under test is the NON-SHIPPING PQC TEST BUILD whose table is
+// that key's (tests\pqc_test_build\build.ps1). Each change of what is served
+// is a new publication (a higher serial).
+//
 // Run: node tools/rollback_pullback_test.mjs [--exe=<virule-client.exe>]
-// (default: build\Release\x64\staging\virule-client.exe)
+// (default: build\Release\x64\pqc-test\virule-client.exe, the PQC test build)
 
 import net from "node:net";
 import crypto from "node:crypto";
@@ -46,10 +58,13 @@ import os from "node:os";
 import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { sandboxProfile } from "./sandbox_profile.mjs";
+import { TEST_CLIENT, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const exeArg = process.argv.find((a) => a.startsWith("--exe="));
-const SOURCE_EXE = exeArg ? path.resolve(exeArg.slice(6)) : path.join(repo, "build", "Release", "x64", "staging", "virule-client.exe");
+requireTestBuild();
+const SOURCE_EXE = exeArg ? path.resolve(exeArg.slice(6)) : TEST_CLIENT;
 const SANDBOX = path.join(os.tmpdir(), "virule-client-pullback-sandbox");
 const PORT = 47612;
 const PAGE_ORIGIN = "https://virule-api-staging.heath-michaels9441.workers.dev";
@@ -193,7 +208,7 @@ function makeZip(entries) {
 function sandboxEnv(root) {
   const temp = path.join(root, "temp");
   fs.mkdirSync(temp, { recursive: true });
-  return { ...process.env, LOCALAPPDATA: root, TEMP: temp, TMP: temp };
+  return { ...process.env, LOCALAPPDATA: root, USERPROFILE: sandboxProfile(root), TEMP: temp, TMP: temp };
 }
 const INSTALL_DIR = path.join(SANDBOX, "Programs", "VIRULE");
 const CLIENT_EXE = path.join(INSTALL_DIR, "virule-client.exe");
@@ -221,7 +236,8 @@ function writeState(extra = {}) {
 }
 function readState() { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, "state.json"), "utf8")); } catch { return {}; } }
 function clientLog() {
-  for (const p of [path.join(SANDBOX, "VIRULE", "logs", "client.log"), path.join(SANDBOX, "VIRULE", "client", "client.log")]) {
+  for (const p of [path.join(SANDBOX, "VIRULE", "client", "logs", "virule-client.log"),
+                   path.join(SANDBOX, "VIRULE", "logs", "client.log"), path.join(SANDBOX, "VIRULE", "client", "client.log")]) {
     try { return fs.readFileSync(p, "utf8"); } catch { /* next */ }
   }
   return "";
@@ -284,13 +300,18 @@ let withdrawn;          // undefined = no field
 let shaServed = pkgSha;
 let packageFetches = 0;
 let forward = false;    // true = the forward manifest: approved = the installed alpha.2
+let serveOverride = null; // a verbatim body (a tampered or replayed signed manifest)
+function currentManifest() {
+  const m = { version: forward ? INSTALLED : RESTORED, channel: "alpha", url: `http://127.0.0.1:${server.address().port}/package.zip`,
+    sha256: shaServed, size: pkg.length, minimumClientVersion: "0.9.0" };
+  if (withdrawn !== undefined && !forward) m.withdrawn = withdrawn;
+  return m;
+}
 const server = http.createServer((req, res) => {
   if (req.url.startsWith("/admin-manifest.json")) {
-    const m = { version: forward ? INSTALLED : RESTORED, channel: "alpha", url: `http://127.0.0.1:${server.address().port}/package.zip`,
-      sha256: shaServed, size: pkg.length, minimumClientVersion: "0.9.0" };
-    if (withdrawn !== undefined && !forward) m.withdrawn = withdrawn;
+    const body = serveOverride ?? signedFor("admin", currentManifest());
     req.on("data", () => {});
-    req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(m)); });
+    req.on("end", () => { res.writeHead(200, { "content-type": "application/json" }); res.end(body); });
     return;
   }
   if (req.url === "/package.zip") { packageFetches++; res.writeHead(200, { "content-type": "application/zip" }); res.end(pkg); return; }
@@ -325,12 +346,24 @@ try {
   await restart(); await requireSandbox("A2");
   u = await claim(false);
   check("a list naming ANOTHER version: no update", !!u && /"update":false/.test(u), u);
-  withdrawn = [2];
+  // A malformed list cannot be signed (the signer refuses it), so the A2
+  // manifest, validly signed WITH its list, has that list made unreadable:
+  // the Client reads no list (withdraws nothing) where the signer signed
+  // one, so the signature cannot verify. INTENDED since the signed
+  // manifests: the manifest itself is REFUSED (the old expectation, "no
+  // update, manifest still accepted", is gone).
+  const signedA = signedFor("admin", currentManifest());   // = what A2 served
+  serveOverride = signedA.replace('"withdrawn":["0.1.1-alpha.3"]', '"withdrawn":[2]');
+  check("(harness) the served text really is the signed one with its list made unreadable", serveOverride !== signedA);
+  let logMark = clientLog().length;
   await restart(); await requireSandbox("A3");
   u = await claim(false);
-  check("a malformed list: no update, and the manifest is still accepted (approved version known)",
-    !!u && /"update":false/.test(u) && u.includes(`"approved_version":"${RESTORED}"`), u);
+  check("a malformed list: no update, and the manifest itself is REFUSED (the signature covers the list as read)",
+    !!u && /"update":false/.test(u) && !u.includes(`"approved_version":"${RESTORED}"`), u);
+  check("...refused as a manifest signature failure (the log)", /manifest signature refused/.test(clientLog().slice(logMark)),
+    clientLog().slice(-400));
   check("...nothing was fetched", packageFetches === 0, String(packageFetches));
+  serveOverride = null;
 
   console.log("B. the withdrawn version claims the ordinary update");
   withdrawn = [INSTALLED];
@@ -339,6 +372,16 @@ try {
   check("Settings: update:true toward the restored release", !!u && /"update":true/.test(u) && u.includes(`"approved_version":"${RESTORED}"`) && u.includes(`"admin_version":"${INSTALLED}"`), u);
   u = await claim(true);
   check("launch check: update:true", !!u && /"update":true/.test(u), u);
+
+  console.log("R. a replayed older manifest (a lower serial) is refused");
+  serveOverride = signedA;   // validly signed (A2 accepted it), but older than the accepted one
+  logMark = clientLog().length;
+  await restart(); await requireSandbox("R");
+  u = await claim(false);
+  check("the replay is refused: no update and no approved version taken from it",
+    !!u && /"update":false/.test(u) && u.includes('"approved_version":""'), u);
+  check("...as a lower serial (the log)", /lower than the accepted/.test(clientLog().slice(logMark)), clientLog().slice(-400));
+  serveOverride = null;
 
   console.log("C. a bad hash is refused by the pipeline");
   shaServed = "0".repeat(64);

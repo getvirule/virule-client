@@ -548,4 +548,189 @@ inline std::string embargo_press_entitlement_message_v2(const std::string& game_
          + "|" + issued_utc;
 }
 
+// ------------------------------------------ HYBRID DOCUMENTS (.h1) ----
+// docs/specs/post-quantum-cryptography.md sections 1, 3, 6 and 7. A hybrid
+// document's signature is ONE ASCII token carrying BOTH signatures (Ed25519
+// and ML-DSA-65 over the identical message bytes, both required):
+//
+//     vh1.<kid>.<Ed25519 signature, base64url 86>.<ML-DSA-65 signature, base64url 4412>
+//
+// and its message is the newest legacy grammar's fields with the KEY ID
+// first, under a `.h1` prefix no legacy grammar uses. The kid in the
+// message must equal the token's kid, and a verifier is always called with
+// the PURPOSE it expects (include/virule/core/pqc/hybrid_signature.hpp, which
+// does the cryptography; this header stays dependency-free and only names
+// the grammar, so both sides build the identical bytes).
+//
+// THE ANTI-DOWNGRADE RULE (spec section 6, I-1): every wrapper built from
+// this source verifies .h1 documents ONLY. Already-shipped wrappers keep
+// their Ed25519-only grammars above forever; nothing here changes them.
+
+inline constexpr const char* kHybridTokenPrefix = "vh1.";
+inline constexpr size_t kHybridEd25519SigChars = 86;
+inline constexpr size_t kHybridMlDsaSigChars = 4412;
+
+// ^[sp]-(embargo|press|qa|eval|manifest)-[1-9][0-9]{0,3}$
+inline bool is_hybrid_kid(const std::string& k) {
+    if (k.size() < 6 || k.size() > 20) return false;
+    if ((k[0] != 's' && k[0] != 'p') || k[1] != '-') return false;
+    const size_t dash = k.rfind('-');
+    if (dash <= 2 || dash + 1 >= k.size()) return false;
+    const std::string purpose = k.substr(2, dash - 2);
+    if (purpose != "embargo" && purpose != "press" && purpose != "qa" && purpose != "eval" &&
+        purpose != "manifest") {
+        return false;
+    }
+    const std::string n = k.substr(dash + 1);
+    if (n.size() > 4 || n[0] < '1' || n[0] > '9') return false;
+    for (const char c : n) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+namespace detail {
+inline bool is_b64url_chars(const std::string& s, size_t from, size_t count) {
+    if (from + count > s.size()) return false;
+    for (size_t i = from; i < from + count; ++i) {
+        const char c = s[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+} // namespace detail
+
+// The token's SHAPE (grammar only; verification is the caller's next step):
+// prefix, a kid, then exactly 86 and 4412 base64url characters. A legacy
+// 128-hex signature is never a token, and a token is never 128 hex.
+inline bool is_hybrid_token(const std::string& s) {
+    if (s.size() < 4 || s.compare(0, 4, kHybridTokenPrefix) != 0) return false;
+    const size_t d1 = s.find('.', 4);
+    if (d1 == std::string::npos) return false;
+    const size_t d2 = s.find('.', d1 + 1);
+    if (d2 == std::string::npos || s.find('.', d2 + 1) != std::string::npos) return false;
+    if (!is_hybrid_kid(s.substr(4, d1 - 4))) return false;
+    if (d2 - d1 - 1 != kHybridEd25519SigChars || s.size() - d2 - 1 != kHybridMlDsaSigChars) return false;
+    return detail::is_b64url_chars(s, d1 + 1, kHybridEd25519SigChars) &&
+           detail::is_b64url_chars(s, d2 + 1, kHybridMlDsaSigChars);
+}
+
+// The kid a token names, or "" when `s` is not a token. The message a
+// verifier rebuilds names this kid; the verifier then requires the two to
+// agree and the kid to be one of its table's keys for the expected purpose.
+inline std::string hybrid_token_kid(const std::string& s) {
+    if (!is_hybrid_token(s)) return std::string();
+    return s.substr(4, s.find('.', 4) - 4);
+}
+
+// An ML-DSA-65 public key fingerprint: lowercase hex SHA-256 (64 hex).
+inline bool is_mldsa_fingerprint(const std::string& s) { return is_public_key_hex(s); }
+
+// ---- spec section 3, the embargo purpose ----
+// The certificate: press_access_utc is '' for a one-date build (the empty
+// optional field stays empty; one grammar for both, unlike cert.v1/v2).
+inline std::string embargo_certificate_message_h1(const std::string& kid, const std::string& game_uuid,
+                                                  const std::string& build_uuid, const std::string& unlock_utc,
+                                                  const std::string& press_access_utc) {
+    return "virule-embargo-cert.h1|" + kid + "|" + game_uuid + "|" + build_uuid + "|" + unlock_utc + "|" +
+           press_access_utc;
+}
+
+inline std::string embargo_release_message_h1(const std::string& kid, const std::string& game_uuid,
+                                              const std::string& build_uuid, const std::string& unlock_utc,
+                                              const std::string& released_utc) {
+    return "virule-embargo-release.h1|" + kid + "|" + game_uuid + "|" + build_uuid + "|" + unlock_utc + "|" +
+           released_utc;
+}
+
+// BUILD-BOUND ONLY: there is no game-scoped hybrid schedule grammar.
+inline std::string embargo_schedule_message_h1(const std::string& kid, const std::string& game_uuid,
+                                               const std::string& build_uuid, const std::string& unlock_utc,
+                                               const std::string& press_access_utc,
+                                               const std::string& updated_utc) {
+    return "virule-embargo-schedule.h1|" + kid + "|" + game_uuid + "|" + build_uuid + "|" + unlock_utc + "|" +
+           press_access_utc + "|" + updated_utc;
+}
+
+// ---- spec section 3, the press purpose (the v2 fields, key reference signed) ----
+inline std::string embargo_press_message_h1(const std::string& kid, const std::string& game_uuid,
+                                            const std::string& build_uuid, const std::string& unlock_utc,
+                                            const std::string& press_access_utc,
+                                            const std::string& installation_id,
+                                            const std::string& press_key_ref, const std::string& issued_utc) {
+    return "virule-embargo-press.h1|" + kid + "|" + game_uuid + "|" + build_uuid + "|" + unlock_utc + "|" +
+           press_access_utc + "|" + installation_id + "|" + press_key_ref + "|" + issued_utc;
+}
+
+inline std::string embargo_press_entitlement_message_h1(const std::string& kid, const std::string& game_uuid,
+                                                        const std::string& build_uuid,
+                                                        const std::string& unlock_utc,
+                                                        const std::string& press_access_utc,
+                                                        const std::string& installation_id,
+                                                        const std::string& press_key_ref,
+                                                        const std::string& issued_utc) {
+    return "virule-press-entitlement.h1|" + kid + "|" + game_uuid + "|" + build_uuid + "|" + unlock_utc + "|" +
+           press_access_utc + "|" + installation_id + "|" + press_key_ref + "|" + issued_utc;
+}
+
+// ---- spec section 3, the qa purpose ----
+// The v2 fields plus the tester machine's ML-DSA fingerprint, placed after
+// the machine key exactly as evaluator.h1 places it (an interpretation of
+// the spec table's "plus"; VIRULE_BACKEND src/v1/qa.ts must build the same).
+inline std::string qa_tester_message_h1(const std::string& kid, const std::string& organization_id,
+                                        const std::string& tester_id, const std::string& machine_key,
+                                        const std::string& machine_mldsa_fpr, const std::string& bound_utc) {
+    return "virule-qa-tester.h1|" + kid + "|" + organization_id + "|" + tester_id + "|" + machine_key + "|" +
+           machine_mldsa_fpr + "|" + bound_utc;
+}
+
+// ---- spec section 3, the eval purpose (staging only) ----
+inline std::string evaluator_message_h1(const std::string& kid, const std::string& evaluator_id,
+                                        const std::string& machine_key, const std::string& machine_mldsa_fpr,
+                                        const std::string& bound_utc) {
+    return "virule-evaluator.h1|" + kid + "|" + evaluator_id + "|" + machine_key + "|" + machine_mldsa_fpr + "|" +
+           bound_utc;
+}
+
+inline std::string evaluation_assignment_message_h1(const std::string& kid, const std::string& assignment_id,
+                                                    const std::string& evaluator_id,
+                                                    const std::string& game_uuid,
+                                                    const std::string& accepted_utc) {
+    return "virule-evaluation-assignment.h1|" + kid + "|" + assignment_id + "|" + evaluator_id + "|" + game_uuid +
+           "|" + accepted_utc;
+}
+
+// The nonce is REQUIRED (there is no nonce-less hybrid grammar).
+inline std::string evaluation_authorization_message_h1(const std::string& kid, const std::string& assignment_id,
+                                                       const std::string& state, const std::string& accepted_utc,
+                                                       const std::string& deadline_utc,
+                                                       const std::string& server_time,
+                                                       const std::string& nonce) {
+    return "virule-evaluation-authorization.h1|" + kid + "|" + assignment_id + "|" + state + "|" + accepted_utc +
+           "|" + deadline_utc + "|" + server_time + "|" + nonce;
+}
+
+// ---- spec section 7, the manifest purpose (signed by the release engines) ----
+// Numbers are their decimal text as the manifest carries them; an absent
+// optional field is ''. Rebuilt from the PARSED fields by every verifier.
+inline std::string admin_manifest_message_h1(const std::string& kid, const std::string& serial,
+                                             const std::string& version, const std::string& url,
+                                             const std::string& sha256, const std::string& size,
+                                             const std::string& minimum_client,
+                                             const std::string& withdrawn_csv) {
+    return "virule-admin-manifest.h1|" + kid + "|" + serial + "|" + version + "|" + url + "|" + sha256 + "|" +
+           size + "|" + minimum_client + "|" + withdrawn_csv;
+}
+
+inline std::string client_manifest_message_h1(const std::string& kid, const std::string& serial,
+                                              const std::string& version, const std::string& url,
+                                              const std::string& sha256, const std::string& size,
+                                              const std::string& service_url, const std::string& service_sha256,
+                                              const std::string& service_size) {
+    return "virule-client-manifest.h1|" + kid + "|" + serial + "|" + version + "|" + url + "|" + sha256 + "|" +
+           size + "|" + service_url + "|" + service_sha256 + "|" + service_size;
+}
+
 } // namespace virule::core::launch_policy

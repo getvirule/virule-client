@@ -92,7 +92,15 @@ inline bool environment_redirected() {
     if (resolved.empty()) return false;
     PWSTR known = nullptr;
     bool redirected = false;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr,
+    // KF_FLAG_DONT_VERIFY (2026-12-03, the same flag as the Desktop's copy,
+    // v2_mvp core environment_redirect.hpp): the shell builds this folder from
+    // the user's shell-folder setting, `%USERPROFILE%\AppData\Local`, expanded
+    // with THIS process's USERPROFILE; a harness that redirects USERPROFILE
+    // too makes that a path that does not exist, and without the flag the
+    // call FAILS (0x80070003), so the check failed open and called a sandboxed
+    // run real (it could then enroll or check in). With it the shell answers
+    // the expanded path either way, and LOCALAPPDATA elsewhere is a mismatch.
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr,
                                        &known)) && known) {
         auto canon = [](std::wstring s) {
             for (wchar_t& c : s) {

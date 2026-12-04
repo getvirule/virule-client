@@ -13,6 +13,13 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>virule_client</ProjectName>
   </PropertyGroup>
+  <!-- Post-quantum (docs/specs/post-quantum-cryptography.md section 8):
+       shared\http_client.hpp runs over the vendored hybrid transport
+       (third_party\virule_core\net\hybrid_https.cpp: libcurl + OpenSSL 3.5,
+       static /MT, third_party\pqc_native). -->
+  <PropertyGroup Label="VirulePqcNative">
+    <VirulePqcNative>curl</VirulePqcNative>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
@@ -60,6 +67,7 @@
   <ItemGroup>
     <ClCompile Include="..\src\client\main.cpp" />
     <ClCompile Include="..\third_party\virule_core\time.cpp" />
+    <ClCompile Include="..\third_party\virule_core\net\hybrid_https.cpp" />
     <ClCompile Include="..\third_party\miniz\miniz.c">
       <!-- C, not C++; miniz is warning-noisy at W4 and third-party. -->
       <CompileAs>CompileAsC</CompileAs>

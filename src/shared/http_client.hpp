@@ -1,17 +1,39 @@
 #pragma once
 // HTTP helpers for the VIRULE services: the HTTPS POST ported from the
-// product's press_key_service::detail::https_post_json (WinHTTP, TLS
-// validation ON - the WinHTTP default - bounded response, the same timeout
-// posture), plus the bounded GET Virule-Setup uses to fetch the release
-// manifest and the client binary from the GitHub release-asset URLs (an
-// https -> https redirect to GitHub's CDN, which WinHTTP's default
-// redirect policy follows). Every response is size-capped by the caller;
-// nothing here ever writes a file.
+// product's press_key_service::detail::https_post_json, the bounded GET used
+// to fetch release manifests and binaries from the GitHub release-asset URLs
+// (an https -> https redirect to GitHub's CDN, which the redirect policy
+// follows), the streamed and ranged downloads, and the account service's
+// requests. Every response is size-capped by the caller; nothing here logs.
+//
+// TRANSPORT (docs/specs/post-quantum-cryptography.md section 8). The Client
+// and the Service run every helper over VIRULE's hybrid post-quantum
+// transport, virule/core/net/hybrid_https.hpp (vendored byte-identical from
+// v2_mvp): libcurl + OpenSSL 3.5, one ClientHello offering X25519MLKEM768
+// first with no classical retry, the certificate decided inside the
+// handshake by the Windows chain engine and SSL policy (as WinHTTP did),
+// the WinHTTP default proxy configuration, WinHTTP's redirect policy,
+// escaping and timeouts. Each helper keeps its signature, caps and status
+// contract exactly.
+//
+// THE SETUP KEEPS WINHTTP. Virule-Setup is the permanent signed Setup's
+// source; setup/virule_setup.vcxproj (and nothing else) defines
+// VIRULE_SETUP_WINHTTP_TRANSPORT, which selects shared/http_client_winhttp.hpp,
+// the pre-migration WinHTTP helpers verbatim. Nothing falls back silently: a
+// build without the define compiles the transport, which does not link
+// without libcurl (VirulePqcNative=curl, third_party/pqc_native).
 
+#if defined(VIRULE_SETUP_WINHTTP_TRANSPORT)
+#include "shared/http_client_winhttp.hpp"
+#else
+
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
+
+#include "virule/core/net/hybrid_https.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -21,56 +43,71 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <winhttp.h>
 #include <bcrypt.h>
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #endif
 
 namespace vclient::http {
 
+namespace net = virule::core::net;
+
+// WinHttpSetTimeouts' four values (resolve, connect, send, receive, in ms),
+// with WinHTTP's meaning (net::Timeouts). Defaults are the manifest check's
+// posture; the evidence test transport (shared/evidence_queue.hpp) passes
+// shorter ones.
+struct Timeouts {
+    int resolve_ms = 10000;
+    int connect_ms = 10000;
+    int send_ms = 15000;
+    int receive_ms = 30000;
+};
+
+namespace detail {
+
+inline net::Request make_request(const wchar_t* method, const wchar_t* host, unsigned short port,
+                                 bool secure, const std::wstring& path, const wchar_t* agent,
+                                 int resolve_ms, int connect_ms, int send_ms, int receive_ms) {
+    net::Request rq;
+    rq.method = method;
+    rq.host = host;
+    rq.port = port;
+    rq.secure = secure;
+    rq.path = path;
+    rq.user_agent = agent;
+    rq.timeouts = net::Timeouts{resolve_ms, connect_ms, send_ms, receive_ms};
+    return rq;
+}
+
+} // namespace detail
+
+// The calling thread's most recent handshake, for a line that already logs
+// an outcome ("; tls=TLSv1.3 X25519MLKEM768"); empty when none completed.
+// Never a secret.
+inline std::string tls_note() {
+    const net::Handshake h = net::last_handshake();
+    if (h.tls_version.empty()) return std::string();
+    return "; tls=" + h.tls_version + " " + h.tls_group;
+}
+
+// POST JSON to https://<host><path>. True once a status line arrived; a body
+// past 16 KB is cut at the cap.
 inline bool https_post_json(const wchar_t* host, const wchar_t* path, const std::string& body,
                             unsigned long& status_out, std::string& body_out) {
     status_out = 0;
     body_out.clear();
-    HINTERNET hsession = WinHttpOpen(L"ViruleClient/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hsession) return false;
-    WinHttpSetTimeouts(hsession, 5000, 5000, 15000, 20000);
-    bool ok = false;
-    HINTERNET hconnect = WinHttpConnect(hsession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (hconnect) {
-        HINTERNET hrequest = WinHttpOpenRequest(hconnect, L"POST", path, nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (hrequest) {
-            static const wchar_t* kHeaders = L"Content-Type: application/json\r\n";
-            if (WinHttpSendRequest(hrequest, kHeaders, static_cast<DWORD>(-1L),
-                    const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
-                    static_cast<DWORD>(body.size()), 0) &&
-                WinHttpReceiveResponse(hrequest, nullptr)) {
-                DWORD status = 0;
-                DWORD sz = sizeof(status);
-                if (WinHttpQueryHeaders(hrequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                    status_out = status;
-                    ok = true;
-                }
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                    if (body_out.size() + avail > 16 * 1024) break;
-                    std::string chunk(avail, '\0');
-                    DWORD read = 0;
-                    if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) || read == 0) break;
-                    body_out.append(chunk.data(), read);
-                }
-            }
-            WinHttpCloseHandle(hrequest);
-        }
-        WinHttpCloseHandle(hconnect);
-    }
-    WinHttpCloseHandle(hsession);
-    return ok;
+    net::Request rq = detail::make_request(L"POST", host, 443, true, path, L"ViruleClient/1.0",
+                                           5000, 5000, 15000, 20000);
+    rq.headers = L"Content-Type: application/json\r\n";
+    rq.body = &body;
+    net::Response rs;
+    net::perform(rq, rs, [&](const char* data, size_t n) {
+        if (body_out.size() + n > 16 * 1024) return false;
+        body_out.append(data, n);
+        return true;
+    });
+    if (!rs.received) return false;
+    status_out = rs.status;
+    return true;
 }
 
 // Bounded GET. `max_bytes` is a hard cap the caller derives from a trusted
@@ -84,49 +121,25 @@ inline bool http_get(const wchar_t* host, unsigned short port, bool secure,
                      unsigned long& status_out, std::string& body_out) {
     status_out = 0;
     body_out.clear();
-    HINTERNET hsession = WinHttpOpen(L"ViruleSetup/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hsession) return false;
-    WinHttpSetTimeouts(hsession, 10000, 10000, 15000, 30000);
-    bool ok = false;
+    if (max_bytes > 0) body_out.reserve(max_bytes < (1u << 20) ? max_bytes : (1u << 20));
+    const net::Request rq = detail::make_request(L"GET", host, port, secure, path, L"ViruleSetup/1.0",
+                                                 10000, 10000, 15000, 30000);
     bool overflow = false;
-    HINTERNET hconnect = WinHttpConnect(hsession, host, port, 0);
-    if (hconnect) {
-        HINTERNET hrequest = WinHttpOpenRequest(hconnect, L"GET", path, nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            secure ? WINHTTP_FLAG_SECURE : 0);
-        if (hrequest) {
-            if (WinHttpSendRequest(hrequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hrequest, nullptr)) {
-                DWORD status = 0;
-                DWORD sz = sizeof(status);
-                if (WinHttpQueryHeaders(hrequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                    status_out = status;
-                    ok = true;
-                }
-                if (max_bytes > 0) body_out.reserve(max_bytes < (1u << 20) ? max_bytes : (1u << 20));
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                    if (body_out.size() + avail > max_bytes) { overflow = true; break; }
-                    std::string chunk(avail, '\0');
-                    DWORD read = 0;
-                    if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) || read == 0) break;
-                    body_out.append(chunk.data(), read);
-                }
-            }
-            WinHttpCloseHandle(hrequest);
+    net::Response rs;
+    net::perform(rq, rs, [&](const char* data, size_t n) {
+        if (body_out.size() + n > max_bytes) {
+            overflow = true;
+            return false;
         }
-        WinHttpCloseHandle(hconnect);
-    }
-    WinHttpCloseHandle(hsession);
+        body_out.append(data, n);
+        return true;
+    });
+    if (rs.received) status_out = rs.status;
     if (overflow) {
         body_out.clear();
         return false;
     }
-    return ok;
+    return rs.received;
 }
 
 // Bounded JSON POST to an explicit host/port, the POST twin of http_get: the
@@ -135,16 +148,7 @@ inline bool http_get(const wchar_t* host, unsigned short port, bool secure,
 // development seam. Same failure contract as http_get, which is what the
 // update-health record relies on: `status_out` is 0 exactly when NO HTTP
 // response was received (DNS, connect, TLS, timeout), and non-zero for any
-// answer the service gave, whatever its status. `timeouts` (WinHTTP resolve,
-// connect, send, receive, in ms) defaults to the manifest check's posture;
-// the evidence test transport (shared/evidence_queue.hpp) passes shorter ones.
-struct Timeouts {
-    int resolve_ms = 10000;
-    int connect_ms = 10000;
-    int send_ms = 15000;
-    int receive_ms = 30000;
-};
-
+// answer the service gave, whatever its status.
 inline bool http_post_json(const wchar_t* host, unsigned short port, bool secure,
                            const wchar_t* path, const std::string& body,
                            size_t max_bytes, unsigned long& status_out,
@@ -152,51 +156,27 @@ inline bool http_post_json(const wchar_t* host, unsigned short port, bool secure
                            const Timeouts& timeouts = Timeouts{}) {
     status_out = 0;
     body_out.clear();
-    HINTERNET hsession = WinHttpOpen(L"ViruleClient/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hsession) return false;
-    WinHttpSetTimeouts(hsession, timeouts.resolve_ms, timeouts.connect_ms,
-                       timeouts.send_ms, timeouts.receive_ms);
-    bool ok = false;
+    net::Request rq = detail::make_request(L"POST", host, port, secure, path, L"ViruleClient/1.0",
+                                           timeouts.resolve_ms, timeouts.connect_ms,
+                                           timeouts.send_ms, timeouts.receive_ms);
+    rq.headers = L"Content-Type: application/json\r\n";
+    rq.body = &body;
     bool overflow = false;
-    HINTERNET hconnect = WinHttpConnect(hsession, host, port, 0);
-    if (hconnect) {
-        HINTERNET hrequest = WinHttpOpenRequest(hconnect, L"POST", path, nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            secure ? WINHTTP_FLAG_SECURE : 0);
-        if (hrequest) {
-            static const wchar_t* kHeaders = L"Content-Type: application/json\r\n";
-            if (WinHttpSendRequest(hrequest, kHeaders, static_cast<DWORD>(-1L),
-                    const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
-                    static_cast<DWORD>(body.size()), 0) &&
-                WinHttpReceiveResponse(hrequest, nullptr)) {
-                DWORD status = 0;
-                DWORD sz = sizeof(status);
-                if (WinHttpQueryHeaders(hrequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                    status_out = status;
-                    ok = true;
-                }
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                    if (body_out.size() + avail > max_bytes) { overflow = true; break; }
-                    std::string chunk(avail, '\0');
-                    DWORD read = 0;
-                    if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) || read == 0) break;
-                    body_out.append(chunk.data(), read);
-                }
-            }
-            WinHttpCloseHandle(hrequest);
+    net::Response rs;
+    net::perform(rq, rs, [&](const char* data, size_t n) {
+        if (body_out.size() + n > max_bytes) {
+            overflow = true;
+            return false;
         }
-        WinHttpCloseHandle(hconnect);
-    }
-    WinHttpCloseHandle(hsession);
+        body_out.append(data, n);
+        return true;
+    });
+    if (rs.received) status_out = rs.status;
     if (overflow) {
         body_out.clear();
         return false;
     }
-    return ok;
+    return rs.received;
 }
 
 // A parsed http(s) URL for the development seams (--self-manifest-url= /
@@ -246,8 +226,7 @@ inline bool parse_url(const std::wstring& s, Url& out) {
 // GET https://<host>/<path> - the production form.
 inline bool https_get(const wchar_t* host, const wchar_t* path, size_t max_bytes,
                       unsigned long& status_out, std::string& body_out) {
-    return http_get(host, INTERNET_DEFAULT_HTTPS_PORT, true, path, max_bytes,
-                    status_out, body_out);
+    return http_get(host, 443, true, path, max_bytes, status_out, body_out);
 }
 
 // Streamed GET to a file with incremental SHA-256, for payloads far too
@@ -258,7 +237,7 @@ inline bool https_get(const wchar_t* host, const wchar_t* path, size_t max_bytes
 // per chunk so a long download can keep the process's activity clock alive;
 // returning false ABORTS the download (an explicit uninstall cancelling an
 // in-flight update must never wait out a 300MB transfer), which counts as
-// failure and removes the partial file.
+// failure and removes the partial file. The body is read only for a 200.
 inline bool https_get_to_file(const wchar_t* host, const wchar_t* path,
                               unsigned long long max_bytes,
                               const std::filesystem::path& target,
@@ -287,64 +266,24 @@ inline bool https_get_to_file(const wchar_t* host, const wchar_t* path,
         if (!out) {
             failed = true;
         } else {
-            HINTERNET hsession = WinHttpOpen(L"ViruleClient/1.0",
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
-                WINHTTP_NO_PROXY_BYPASS, 0);
-            if (hsession) {
-                // A large download over a slow link needs a patient receive
-                // timeout per read, not per transfer.
-                WinHttpSetTimeouts(hsession, 10000, 10000, 30000, 60000);
-                HINTERNET hconnect = WinHttpConnect(hsession, host,
-                    INTERNET_DEFAULT_HTTPS_PORT, 0);
-                if (hconnect) {
-                    HINTERNET hrequest = WinHttpOpenRequest(hconnect, L"GET", path,
-                        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                        WINHTTP_FLAG_SECURE);
-                    if (hrequest) {
-                        if (WinHttpSendRequest(hrequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                            WinHttpReceiveResponse(hrequest, nullptr)) {
-                            DWORD status = 0;
-                            DWORD sz = sizeof(status);
-                            if (WinHttpQueryHeaders(hrequest,
-                                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
-                                    WINHTTP_NO_HEADER_INDEX)) {
-                                status_out = status;
-                                ok = (status == 200);
-                            }
-                            if (ok) {
-                                std::string chunk;
-                                DWORD avail = 0;
-                                while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                                    if (size_out + avail > max_bytes) { failed = true; break; }
-                                    chunk.resize(avail);
-                                    DWORD read = 0;
-                                    if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) ||
-                                        read == 0) {
-                                        break;
-                                    }
-                                    if (!out.write(chunk.data(), (std::streamsize)read).good()) {
-                                        failed = true;
-                                        break;
-                                    }
-                                    if (BCryptHashData(hash, (PUCHAR)chunk.data(), read, 0) != 0) {
-                                        failed = true;
-                                        break;
-                                    }
-                                    size_out += read;
-                                    if (on_progress && !on_progress()) {
-                                        failed = true; // cancelled
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        WinHttpCloseHandle(hrequest);
-                    }
-                    WinHttpCloseHandle(hconnect);
-                }
-                WinHttpCloseHandle(hsession);
+            // A large download over a slow link needs a patient receive
+            // timeout per read, not per transfer.
+            const net::Request rq = detail::make_request(L"GET", host, 443, true, path, L"ViruleClient/1.0",
+                                                         10000, 10000, 30000, 60000);
+            net::Response rs;
+            net::perform(rq, rs,
+                [&](const char* data, size_t n) {
+                    if (size_out + n > max_bytes) { failed = true; return false; }
+                    if (!out.write(data, (std::streamsize)n).good()) { failed = true; return false; }
+                    if (BCryptHashData(hash, (PUCHAR)data, (ULONG)n, 0) != 0) { failed = true; return false; }
+                    size_out += n;
+                    if (on_progress && !on_progress()) { failed = true; return false; }  // cancelled
+                    return true;
+                },
+                [](const net::Response& r) { return r.status == 200; });
+            if (rs.received) {
+                status_out = rs.status;
+                ok = (rs.status == 200);
             }
         }
     }
@@ -373,7 +312,7 @@ inline bool https_get_to_file(const wchar_t* host, const wchar_t* path,
 // the 206 answer's bytes written as they arrive, `bytes_out` what was
 // written, `status_out` 0 exactly when no HTTP response was received.
 // `keep_going` false ABORTS the read (a pause, a stop); the caller keeps
-// the file and resumes from its length. Nothing here logs.
+// the file and resumes from its length. Nothing here logs. No redirects.
 //
 // THE WHOLE OBJECT (2026-10-22): `whole_length` > 0 says the caller asked
 // for the WHOLE object from byte 0 (a received evidence file,
@@ -389,62 +328,31 @@ inline bool request_to_file(const wchar_t* host, unsigned short port, bool secur
                             unsigned long long whole_length = 0) {
     status_out = 0;
     bytes_out = 0;
-    HINTERNET hsession = WinHttpOpen(L"ViruleClient/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hsession) return false;
-    WinHttpSetTimeouts(hsession, 10000, 10000, 30000, 60000);
+    net::Request rq = detail::make_request(L"GET", host, port, secure, path, L"ViruleClient/1.0",
+                                           10000, 10000, 30000, 60000);
+    rq.headers = headers;
+    rq.redirects = net::Redirects::Never;
     bool ok = false;
     bool failed = false;
-    HINTERNET hconnect = WinHttpConnect(hsession, host, port, 0);
-    if (hconnect) {
-        HINTERNET hrequest = WinHttpOpenRequest(hconnect, L"GET", path.c_str(), nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
-        if (hrequest) {
-            DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(hrequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-            if (WinHttpSendRequest(hrequest,
-                    headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-                    headers.empty() ? 0 : static_cast<DWORD>(-1L),
-                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hrequest, nullptr)) {
-                DWORD status = 0;
-                DWORD sz = sizeof(status);
-                if (WinHttpQueryHeaders(hrequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                    status_out = status;
-                    ok = (status == 206);
-                    if (!ok && status == 200 && whole_length > 0) {
-                        // Content-Length as a 64-bit number; absent (chunked) = refused.
-                        unsigned long long length = 0;
-                        DWORD lsz = sizeof(length);
-                        if (WinHttpQueryHeaders(hrequest,
-                                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
-                                WINHTTP_HEADER_NAME_BY_INDEX, &length, &lsz, WINHTTP_NO_HEADER_INDEX)) {
-                            ok = (length == whole_length);
-                        }
-                    }
-                }
-                if (ok) {
-                    std::string chunk;
-                    DWORD avail = 0;
-                    while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                        if (bytes_out + avail > max_bytes) { failed = true; break; }
-                        chunk.resize(avail);
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) || read == 0) break;
-                        if (fwrite(chunk.data(), 1, read, out) != read) { failed = true; break; }
-                        bytes_out += read;
-                        if (keep_going && !keep_going()) { failed = true; break; }
-                    }
-                }
+    net::Response rs;
+    net::perform(rq, rs,
+        [&](const char* data, size_t n) {
+            if (bytes_out + n > max_bytes) { failed = true; return false; }
+            if (fwrite(data, 1, n, out) != n) { failed = true; return false; }
+            bytes_out += n;
+            if (keep_going && !keep_going()) { failed = true; return false; }
+            return true;
+        },
+        [&](const net::Response& r) {
+            ok = (r.status == 206);
+            // Content-Length as a 64-bit number; absent (chunked) = refused.
+            if (!ok && r.status == 200 && whole_length > 0 && r.content_length >= 0) {
+                ok = (static_cast<unsigned long long>(r.content_length) == whole_length);
             }
-            WinHttpCloseHandle(hrequest);
-        }
-        WinHttpCloseHandle(hconnect);
-    }
-    WinHttpCloseHandle(hsession);
-    return ok && !failed;
+            return ok;
+        });
+    if (rs.received) status_out = rs.status;
+    return rs.received && ok && !failed;
 }
 
 // One bounded request with caller-supplied headers (the account service:
@@ -461,54 +369,30 @@ inline bool request(const wchar_t* method, const wchar_t* host, unsigned short p
                     const Timeouts& timeouts = Timeouts{}) {
     status_out = 0;
     body_out.clear();
-    HINTERNET hsession = WinHttpOpen(L"ViruleClient/1.0",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hsession) return false;
-    WinHttpSetTimeouts(hsession, timeouts.resolve_ms, timeouts.connect_ms,
-                       timeouts.send_ms, timeouts.receive_ms);
-    bool ok = false;
+    net::Request rq = detail::make_request(method, host, port, secure, path, L"ViruleClient/1.0",
+                                           timeouts.resolve_ms, timeouts.connect_ms,
+                                           timeouts.send_ms, timeouts.receive_ms);
+    rq.headers = headers;
+    rq.body = &body;
+    rq.redirects = net::Redirects::Never;
     bool overflow = false;
-    HINTERNET hconnect = WinHttpConnect(hsession, host, port, 0);
-    if (hconnect) {
-        HINTERNET hrequest = WinHttpOpenRequest(hconnect, method, path.c_str(), nullptr,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            secure ? WINHTTP_FLAG_SECURE : 0);
-        if (hrequest) {
-            DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(hrequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-            if (WinHttpSendRequest(hrequest,
-                    headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-                    headers.empty() ? 0 : static_cast<DWORD>(-1L),
-                    body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
-                    static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) &&
-                WinHttpReceiveResponse(hrequest, nullptr)) {
-                DWORD status = 0;
-                DWORD sz = sizeof(status);
-                if (WinHttpQueryHeaders(hrequest,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX)) {
-                    status_out = status;
-                    ok = true;
-                }
-                DWORD avail = 0;
-                while (WinHttpQueryDataAvailable(hrequest, &avail) && avail > 0) {
-                    if (body_out.size() + avail > max_bytes) { overflow = true; break; }
-                    std::string chunk(avail, '\0');
-                    DWORD read = 0;
-                    if (!WinHttpReadData(hrequest, chunk.data(), avail, &read) || read == 0) break;
-                    body_out.append(chunk.data(), read);
-                }
-            }
-            WinHttpCloseHandle(hrequest);
+    net::Response rs;
+    net::perform(rq, rs, [&](const char* data, size_t n) {
+        if (body_out.size() + n > max_bytes) {
+            overflow = true;
+            return false;
         }
-        WinHttpCloseHandle(hconnect);
-    }
-    WinHttpCloseHandle(hsession);
+        body_out.append(data, n);
+        return true;
+    });
+    if (rs.received) status_out = rs.status;
     if (overflow) {
         body_out.clear();
         return false;
     }
-    return ok;
+    return rs.received;
 }
 
 } // namespace vclient::http
+
+#endif // VIRULE_SETUP_WINHTTP_TRANSPORT

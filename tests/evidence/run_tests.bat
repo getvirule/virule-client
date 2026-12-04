@@ -12,7 +12,10 @@ set "HERE=%~dp0"
 set "ROOT=%HERE%..\.."
 set "OUT=%ROOT%\build\tests\evidence"
 if not exist "%OUT%" mkdir "%OUT%"
-cl /nologo /std:c++20 /EHsc /W4 /DUNICODE /D_UNICODE /I"%ROOT%\src" /I"%ROOT%\third_party\virule_core\include" "%HERE%evidence_tests.cpp" "%ROOT%\third_party\virule_core\time.cpp" /Fo"%OUT%\\" /Fe"%OUT%\evidence_tests.exe" || exit /b 1
+rem shared\http_client.hpp runs over the hybrid transport (libcurl + OpenSSL 3.5).
+set "PQC=%ROOT%\third_party\pqc_native\installed\x64\x64-windows-static"
+if not exist "%PQC%\lib\libcurl.lib" ( echo pqc_native not built: run third_party\pqc_native\build.ps1 & exit /b 1 )
+cl /nologo /std:c++20 /EHsc /W4 /MT /DUNICODE /D_UNICODE /DCURL_STATICLIB /I"%ROOT%\src" /I"%ROOT%\third_party\virule_core\include" /I"%PQC%\include" "%HERE%evidence_tests.cpp" "%ROOT%\third_party\virule_core\time.cpp" "%ROOT%\third_party\virule_core\net\hybrid_https.cpp" /Fo"%OUT%\\" /Fe"%OUT%\evidence_tests.exe" /link /LIBPATH:"%PQC%\lib" libcurl.lib libssl.lib libcrypto.lib libzs.lib crypt32.lib ws2_32.lib advapi32.lib user32.lib bcrypt.lib secur32.lib iphlpapi.lib winhttp.lib || exit /b 1
 "%OUT%\evidence_tests.exe" || exit /b 1
 node "%ROOT%\tools\evidence_queue_test.mjs" "%OUT%\evidence_tests.exe"
 exit /b %ERRORLEVEL%

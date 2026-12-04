@@ -10,6 +10,10 @@
 // to that repository's releases/download/ prefix, exact declared size,
 // exact SHA-256 (never waived), Authenticode validity and the VIRULE
 // signer identity (CN=Heath Michaels). GitHub is transport, not trust.
+// THIS Client additionally requires the manifest itself to carry VIRULE's
+// hybrid manifest signature with a serial no lower than the highest it
+// accepted (shared/manifest_signature.hpp; post-quantum spec section 7);
+// the permanent Setups keep the unsigned-manifest trust (spec section 9).
 //
 // LIFECYCLE (download first, swap only when safe):
 //
@@ -55,8 +59,9 @@
 // sandboxed run, shared/dev_seams.hpp, audit L-24):
 //   --self-manifest-url=   fetch the release manifest from a loopback
 //                          server; relaxes
-//                          ONLY the repository url pin, never the grammar
-//                          and never the hash gate
+//                          ONLY the repository url pin, never the grammar,
+//                          the hash gate or the manifest's hybrid
+//                          signature and serial
 //   --dev-unsigned         waives ONLY the signature gates (the exact
 //                          seam Virule-Setup has)
 
@@ -76,6 +81,7 @@
 #include "shared/json_scan.hpp"
 #include "shared/lifecycle_intent.hpp"
 #include "shared/logging.hpp"
+#include "shared/manifest_signature.hpp"
 #include "shared/paths.hpp"
 #include "shared/uninstall.hpp" // kUninstallKey (DisplayVersion refresh)
 #include "shared/verify_binary.hpp"
@@ -373,6 +379,25 @@ inline bool fetch_manifest(Manifest& out, std::string& why) {
         why = "manifest size missing or out of bounds";
         return false;
     }
+    // THE SIGNED MANIFEST (VIRULE/docs/specs/post-quantum-cryptography.md
+    // section 7; shared/manifest_signature.hpp): the client's own fields AND
+    // the service fields, exactly as the scanners read them, are inside the
+    // hybrid-signed message, and the serial is never lower than the highest
+    // this Client accepted. A refusal is this function's ordinary failure;
+    // the --self-manifest-url seam does not relax it.
+    {
+        namespace ms = manifest_signature;
+        const ms::ClientFields f = ms::client_fields_as_read(body);
+        const ms::Outcome signed_by = ms::accept_manifest(ms::Kind::Client, ms::serial_file(ms::Kind::Client), body,
+                                                          ms::client_rest(f));
+        if (!signed_by.accepted) {
+            why = signed_by.why;
+            return false;
+        }
+        if (!signed_by.floor_saved) {
+            log::client("self-update: the accepted manifest serial could not be recorded");
+        }
+    }
     // The service fields are additive: a malformed set refuses only the
     // service (logged), never the client's own update.
     std::string service_why;
@@ -443,7 +468,7 @@ inline bool stage_update(const Manifest& m) {
             log::client("self-update: download aborted (uninstall in progress)");
         } else {
             log::client("self-update: download failed, status=" +
-                        std::to_string(status));
+                        std::to_string(status) + http::tls_note());
         }
         ec.clear();
         std::filesystem::remove(staged, ec);

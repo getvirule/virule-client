@@ -100,6 +100,7 @@
 #include "shared/launch_name.hpp"
 #include "virule/core/evaluation_distribution.hpp"
 #include "virule/core/evaluation_evidence.hpp"
+#include "virule/core/launch_policy.hpp"
 #include "virule/core/malware_scan.hpp"
 #include "virule/core/verified_content.hpp"
 #include "virule/core/zip_entry.hpp"
@@ -156,7 +157,6 @@ inline constexpr std::int64_t kRescanEverySeconds = 1800;
 inline constexpr DWORD kPollWithoutWakeMs = 60000;
 inline constexpr DWORD kPausedPollMs = 60000;
 
-// ------------------------------------------------------------ digests ----
 // ---- a job record that is actually written (2026-12-03).
 // ed::write_job is atomic (a flushed temp file, then MoveFileExW with
 // REPLACE_EXISTING), and that replace FAILS with ERROR_ACCESS_DENIED while
@@ -178,6 +178,7 @@ inline bool write_job_record(const fs::path& root, const ed::Job& j) {
     return false;
 }
 
+// ------------------------------------------------------------ digests ----
 
 #if defined(_WIN32)
 inline std::string digest_hex(const wchar_t* alg_name, const unsigned char* data, size_t n) {
@@ -275,6 +276,17 @@ struct Service {
     virtual std::string machine_bind_body(const std::string& /*role*/) {
         return "{\"machine_key\":\"" + machine_key() + "\"}";
     }
+    // THE HYBRID FORMS (post-quantum spec I-4, W1 to W3; staging only;
+    // VIRULE_BACKEND src/evaluations/authorize.ts). The bind body with
+    // `hybrid_proof` beside the legacy proof ("" = this computer cannot make
+    // one now: its ML-DSA key is unavailable), this computer's ML-DSA
+    // fingerprint ("" = unavailable), and whether `token` is VIRULE's hybrid
+    // signature of purpose `eval` over `message`. The production service
+    // makes and verifies them (main.cpp); the defaults make nothing and
+    // verify nothing, so no hybrid document is ever written without them.
+    virtual std::string machine_bind_body_hybrid(const std::string& /*role*/) { return ""; }
+    virtual std::string machine_fingerprint() { return ""; }
+    virtual bool eval_h1_valid(const std::string& /*message*/, const std::string& /*token*/) { return false; }
 };
 
 // ------------------------------------------------------------ control ----
@@ -424,6 +436,9 @@ inline std::string control(const std::string& payload, const fs::path& root) {
     // running to notice it); a running download notices at its next range.
     ed::Job j;
     if (ed::install_for_assignment(root, assignment, j)) {
+        // The in-memory pause/retry sets above already steer the driver; the
+        // record follows them (write_job_record: a busy record is written
+        // again until the replace lands).
         if (action == "pause" && (j.state == "queued" || j.state == "downloading")) {
             j.state = "paused"; j.paused = true; j.updated_utc = utc_now(); (void)write_job_record(root, j);
         } else if (action == "resume" && j.state == "paused") {
@@ -436,9 +451,6 @@ inline std::string control(const std::string& payload, const fs::path& root) {
     return "{\"type\":\"transfer_control\",\"ok\":true}";
 }
 
-        // The in-memory pause/retry sets above already steer the driver; the
-        // record follows them (write_job_record: a busy record is written
-        // again until the replace lands).
 // ----------------------------------------------------------- the pass ----
 
 struct DriverConfig {
@@ -1272,6 +1284,14 @@ inline void run_upload(const DriverConfig& cfg, ed::Job& j, const std::string& e
 inline fs::path assignments_dir(const fs::path& root) { return root / L"evaluator" / L"assignments"; }
 inline fs::path ticket_path(const fs::path& root, const std::string& id) { return assignments_dir(root) / fs::path(id) / L"ticket.json"; }
 inline fs::path credential_path(const fs::path& root) { return root / L"security" / L"evaluator.cred"; }
+// THE HYBRID EVALUATION DOCUMENTS (post-quantum spec I-4; staging only): a
+// SEPARATE credential and ticket file, so the legacy documents that
+// already-built evaluation builds read are never replaced, and a hybrid one
+// is never read as legacy. Same shapes plus "form":"h1" (and the
+// credential's machine_mldsa_fpr); each signature is the `vh1.` token.
+// Evaluation builds from the new wrapper read only these.
+inline fs::path credential_h1_path(const fs::path& root) { return root / L"security" / L"evaluator_h1.cred"; }
+inline fs::path ticket_h1_path(const fs::path& root, const std::string& id) { return assignments_dir(root) / fs::path(id) / L"ticket_h1.json"; }
 
 // The ticket and the credential the wrapper verifies at launch
 // (v2_mvp docs/EVALUATION_VIRULE.md section 2): asked of the service, written
@@ -1284,6 +1304,146 @@ inline fs::path credential_path(const fs::path& root) { return root / L"security
 // badly (the install defers and tries again) or this computer's (no
 // identity: the install fails).
 struct ChainOutcome { bool ok = false; bool retryable = true; std::string why; std::string code; };
+
+/**
+ * THE HYBRID CHAIN (post-quantum spec I-4; VIRULE_BACKEND
+ * src/evaluations/authorize.ts, staging only), made after the legacy chain
+ * and NEVER a reason it fails (the Client cannot tell which form an
+ * assignment's build reads, and a build from the new wrapper reads only
+ * these): the evaluator credential asked again WITH the hybrid proof (the
+ * service answers only `evaluator.h1` to it), verified under VIRULE's `eval`
+ * key and naming this computer's two keys, written to evaluator_h1.cred;
+ * then the hybrid ticket, POST /v1/assignments/<id>/ticket {credential},
+ * verified likewise, written to ticket_h1.json. Each failure is logged and
+ * tried again at the next install pass or "verify" (before every launch).
+ * Returns whether both were written.
+ */
+inline bool hybrid_chain_attempt(const DriverConfig& cfg, const std::string& assignment_id, const std::string& evaluator_id,
+                                 const std::string& game_uuid, const std::string& machine, const std::string& install_dir,
+                                 const std::string& launch_exe, const std::string& revision_id, bool& not_offered) {
+    // not_offered: the service answered DEFINITIVELY that it does not issue
+    // the hybrid chain (503 hybrid_unavailable, or a success that is not the
+    // hybrid document: a service that does not speak it, or one signing under
+    // a key this build does not hold). Anything else (no answer, clock skew,
+    // a 5xx, 429, any other refusal) is retried at the next pass as before.
+    not_offered = false;
+    const auto unavailable = [](const Reply& r) {
+        return r.status == 503 && r.body.find("\"hybrid_unavailable\"") != std::string::npos;
+    };
+    namespace lp = virule::core::launch_policy;
+    const std::string fpr = cfg.service->machine_fingerprint();
+    const std::string bind = cfg.service->machine_bind_body_hybrid("evaluator");
+    if (!lp::is_mldsa_fingerprint(fpr) || bind.empty()) {
+        log(cfg, "hybrid launch chain for " + assignment_id + " waits: this computer's ML-DSA key is unavailable");
+        return false;
+    }
+    const Reply c = cfg.service->call("POST", "/v1/assignments/credential", bind, "application/json", {});
+    if (c.status != 200 && c.status != 201) {
+        not_offered = unavailable(c);
+        log(cfg, "hybrid launch chain for " + assignment_id + ": no hybrid credential (" + std::to_string(c.status) + ")");
+        return false;
+    }
+    std::string_view cred_raw;
+    std::string cev, ckey, cfpr, bound, csig;
+    if (!ev::json::member(c.body, "credential", cred_raw) ||
+        !ev::json::get_string(cred_raw, "evaluator_id", cev) || cev != evaluator_id ||
+        !ev::json::get_string(cred_raw, "machine_key", ckey) || ckey != machine ||
+        !ev::json::get_string(cred_raw, "machine_mldsa_fpr", cfpr) || cfpr != fpr ||
+        !ev::json::get_string(cred_raw, "bound_utc", bound) || !ev::json::get_string(cred_raw, "signature", csig) ||
+        !lp::is_hybrid_token(csig) ||
+        !cfg.service->eval_h1_valid(lp::evaluator_message_h1(lp::hybrid_token_kid(csig), cev, ckey, cfpr, bound), csig)) {
+        not_offered = true;
+        log(cfg, "hybrid launch chain for " + assignment_id + ": the hybrid credential did not verify; nothing written");
+        return false;
+    }
+    const std::string cred_doc = "{\"version\":1,\"form\":\"h1\",\"evaluator_id\":" + ev::json::quote(cev) +
+        ",\"machine_key\":" + ev::json::quote(ckey) + ",\"machine_mldsa_fpr\":" + ev::json::quote(cfpr) +
+        ",\"bound_utc\":" + ev::json::quote(bound) + ",\"signature\":" + ev::json::quote(csig) + "}\n";
+    std::error_code ec;
+    fs::create_directories(credential_h1_path(cfg.root).parent_path(), ec);
+    if (!ev::write_file_atomic(credential_h1_path(cfg.root), cred_doc)) {
+        log(cfg, "hybrid launch chain for " + assignment_id + ": the hybrid credential could not be written");
+        return false;
+    }
+    const std::string ask = "{\"credential\":{\"evaluator_id\":" + ev::json::quote(cev) + ",\"machine_key\":" +
+        ev::json::quote(ckey) + ",\"machine_mldsa_fpr\":" + ev::json::quote(cfpr) + ",\"bound_utc\":" +
+        ev::json::quote(bound) + ",\"signature\":" + ev::json::quote(csig) + "}}";
+    const Reply t = cfg.service->call("POST", "/v1/assignments/" + assignment_id + "/ticket", ask, "application/json", {});
+    if (t.status != 200) {
+        not_offered = unavailable(t);
+        log(cfg, "hybrid launch chain for " + assignment_id + ": no hybrid ticket (" + std::to_string(t.status) + ")");
+        return false;
+    }
+    std::string_view ticket_raw;
+    std::string aid, tev, guid, acc, tsig;
+    if (!ev::json::member(t.body, "ticket", ticket_raw) ||
+        !ev::json::get_string(ticket_raw, "assignment_id", aid) || aid != assignment_id ||
+        !ev::json::get_string(ticket_raw, "evaluator_id", tev) || tev != evaluator_id ||
+        !ev::json::get_string(ticket_raw, "game_uuid", guid) || guid != game_uuid ||
+        !ev::json::get_string(ticket_raw, "accepted_utc", acc) || !ev::json::get_string(ticket_raw, "signature", tsig) ||
+        !lp::is_hybrid_token(tsig) ||
+        !cfg.service->eval_h1_valid(lp::evaluation_assignment_message_h1(lp::hybrid_token_kid(tsig), aid, tev, guid, acc), tsig)) {
+        not_offered = true;
+        log(cfg, "hybrid launch chain for " + assignment_id + ": the hybrid ticket did not verify; nothing written");
+        return false;
+    }
+    const std::string ticket_doc = "{\"version\":1,\"form\":\"h1\",\"assignment_id\":" + ev::json::quote(aid) +
+        ",\"evaluator_id\":" + ev::json::quote(tev) + ",\"game_uuid\":" + ev::json::quote(guid) +
+        ",\"accepted_utc\":" + ev::json::quote(acc) + ",\"signature\":" + ev::json::quote(tsig) +
+        ",\"install_path\":" + ev::json::quote(install_dir) + ",\"launch_exe\":" + ev::json::quote(launch_exe) +
+        ",\"revision_id\":" + ev::json::quote(revision_id) + "}\n";
+    fs::create_directories(ticket_h1_path(cfg.root, aid).parent_path(), ec);
+    if (!ev::write_file_atomic(ticket_h1_path(cfg.root, aid), ticket_doc)) {
+        log(cfg, "hybrid launch chain for " + assignment_id + ": the hybrid ticket could not be written");
+        return false;
+    }
+    return true;
+}
+
+// THE BACK-OFF (the orchestrator's note of 2026-12-03): until a service can
+// issue the hybrid chain (production before its hybrid secrets ship, or a
+// service that does not speak it) every attempt would be refused, and the
+// install pass and "verify" (before every launch) would ask again each time.
+// After a DEFINITIVE answer that the chain is not offered (503
+// hybrid_unavailable, or a success that is not a hybrid document this build
+// verifies) the chain of that assignment is not asked for again for a day
+// (evaluator\assignments\<id>\hybrid_chain_backoff.json, no secret). A
+// transient failure (no answer, clock skew, a 5xx, 429, any other refusal)
+// or a missing ML-DSA key sets none and is retried as before, so a staging
+// evaluator is never kept from the chain for a day by a hiccup; a success
+// clears it. A production Client therefore adds at most one request a day
+// per assignment.
+inline constexpr std::int64_t kHybridChainBackoffSeconds = 24 * 3600;
+inline fs::path hybrid_backoff_path(const fs::path& root, const std::string& id) {
+    return assignments_dir(root) / fs::path(id) / L"hybrid_chain_backoff.json";
+}
+
+inline bool ensure_hybrid_chain(const DriverConfig& cfg, const std::string& assignment_id, const std::string& evaluator_id,
+                                const std::string& game_uuid, const std::string& machine, const std::string& install_dir,
+                                const std::string& launch_exe, const std::string& revision_id) {
+    const fs::path backoff = hybrid_backoff_path(cfg.root, assignment_id);
+    const std::int64_t now = now_of(cfg);
+    std::int64_t next = 0;
+    const std::string held = ev::read_document(backoff);
+    // A clock moved back far past the back-off does not strand it.
+    if (!held.empty() && ev::json::get_int(held, "next_utc", next) && now < next &&
+        next - now <= kHybridChainBackoffSeconds) {
+        return false;
+    }
+    bool not_offered = false;
+    const bool ok = hybrid_chain_attempt(cfg, assignment_id, evaluator_id, game_uuid, machine, install_dir, launch_exe,
+                                         revision_id, not_offered);
+    std::error_code ec;
+    if (ok) {
+        fs::remove(backoff, ec);
+    } else if (not_offered) {
+        fs::create_directories(backoff.parent_path(), ec);
+        (void)ev::write_file_atomic(backoff, "{\"version\":1,\"next_utc\":" +
+                                                 std::to_string(now + kHybridChainBackoffSeconds) + "}\n");
+        log(cfg, "hybrid launch chain for " + assignment_id + ": not offered by the service; not asked again for a day");
+    }
+    return ok;
+}
 
 inline ChainOutcome ensure_launch_chain(const DriverConfig& cfg, const std::string& assignment_id,
                                         const std::string& install_dir, const std::string& launch_exe,
@@ -1346,6 +1506,8 @@ inline ChainOutcome ensure_launch_chain(const DriverConfig& cfg, const std::stri
     fs::create_directories(credential_path(cfg.root).parent_path(), ec);
     if (!ev::write_file_atomic(credential_path(cfg.root), cred_doc)) { r.why = "The credential could not be written."; return r; }
     r.ok = true;
+    // The hybrid documents beside them (never a reason this chain fails).
+    (void)ensure_hybrid_chain(cfg, aid, evid, guid, machine, install_dir, launch_exe, revision_id);
     return r;
 }
 

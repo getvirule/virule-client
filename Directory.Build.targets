@@ -32,4 +32,28 @@
     <Message Importance="high" Text="VIRULE ENVIRONMENT: STAGING  (output: $(OutDir))" />
   </Target>
 
+  <!-- THE PQC TEST FLAVOR (Directory.Build.props; src\shared\hybrid_table.hpp):
+       VIRULE_TEST_HYBRID_KEYS and the generated test table's directory, only
+       with VIRULE_PQC_TEST=1 AND VIRULE_ENV=Staging, never for the Setup. -->
+  <ItemDefinitionGroup Condition="'$(VIRULE_PQC_TEST)' == '1' And '$(VIRULE_ENV)' == 'Staging'">
+    <ClCompile>
+      <PreprocessorDefinitions>VIRULE_TEST_HYBRID_KEYS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(SolutionDir)build\pqc-test-gen;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <Target Name="VirulePqcTestFlavor" BeforeTargets="ClCompile" Condition="'$(VIRULE_PQC_TEST)' != ''">
+    <Error Condition="'$(VIRULE_PQC_TEST)' != '1' Or '$(VIRULE_ENV)' != 'Staging'"
+           Text="VIRULE_PQC_TEST=1 is the PQC test flavor and requires VIRULE_ENV=Staging" />
+    <Error Condition="'$(MSBuildProjectName)' == 'virule_setup'"
+           Text="the PQC test flavor never builds the Setup" />
+    <Error Condition="!Exists('$(SolutionDir)build\pqc-test-gen\pqc_test_hybrid_keys.hpp')"
+           Text="the PQC test table is not generated: run tests\pqc_test_build\build.ps1" />
+    <Message Importance="high" Text="VIRULE PQC TEST FLAVOR: TEST hybrid keys, never published (output: $(OutDir))" />
+  </Target>
+
+  <!-- OpenSSL 3.5 + libcurl, per-project opt-in (VirulePqcNative): the
+       Client and the Service only, never the Setup. -->
+  <Import Project="third_party\pqc_native\pqc_native.targets" />
+
 </Project>

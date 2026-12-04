@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OpenSSL 3.5 LTS + libcurl for the VIRULE Client's native projects
+  (docs/specs/post-quantum-cryptography.md section 8; owner brief 2026-12-03
+  items 3 and 5). The same pin as v2_mvp\third_party\pqc_native: vcpkg.json
+  and build.ps1 here are byte-identical copies of the Desktop's, and this
+  file differs from the Desktop's only in this comment. Imported by
+  Directory.Build.targets for
+  every project; it does NOTHING unless the project opts in with
+
+      <VirulePqcNative>headers</VirulePqcNative>  include paths only (static libraries)
+      <VirulePqcNative>crypto</VirulePqcNative>   + libcrypto (ML-DSA / Ed25519 / SHA-256)
+      <VirulePqcNative>curl</VirulePqcNative>     + libcurl, libssl, libcrypto, zlib
+
+  The Client (virule_client) and the Service (virule_service) opt in with
+  `curl`. VIRULE SETUP NEVER OPTS IN: it is the permanent signed Setup's
+  source, its network path stays WinHTTP (VIRULE_SETUP_WINHTTP_TRANSPORT in
+  setup\virule_setup.vcxproj selects shared\http_client_winhttp.hpp), so a
+  Setup build is byte-for-byte unaffected by this file.
+  The libraries are static, /MT, built by build.ps1 into installed\ (git-
+  ignored). A missing build is a clear build error, never a silent fallback:
+  run third_party\pqc_native\build.ps1.
+-->
+<Project>
+  <PropertyGroup Condition="'$(VirulePqcNative)' != ''">
+    <VirulePqcTriplet Condition="'$(Platform)' == 'Win32'">x86-windows-static</VirulePqcTriplet>
+    <VirulePqcTriplet Condition="'$(Platform)' == 'x64'">x64-windows-static</VirulePqcTriplet>
+    <VirulePqcRoot>$(MSBuildThisFileDirectory)installed\$(Platform)\$(VirulePqcTriplet)\</VirulePqcRoot>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup Condition="'$(VirulePqcNative)' != ''">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(VirulePqcRoot)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>CURL_STATICLIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(VirulePqcNative)' == 'crypto'">
+    <Link>
+      <AdditionalLibraryDirectories>$(VirulePqcRoot)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>libcrypto.lib;crypt32.lib;ws2_32.lib;advapi32.lib;user32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(VirulePqcNative)' == 'curl'">
+    <Link>
+      <AdditionalLibraryDirectories>$(VirulePqcRoot)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>libcurl.lib;libssl.lib;libcrypto.lib;libzs.lib;crypt32.lib;ws2_32.lib;advapi32.lib;user32.lib;bcrypt.lib;secur32.lib;iphlpapi.lib;winhttp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <Target Name="VirulePqcNativeCheck" BeforeTargets="ClCompile" Condition="'$(VirulePqcNative)' != ''">
+    <Error Condition="'$(VirulePqcTriplet)' == ''" Text="pqc_native: unsupported platform '$(Platform)'" />
+    <Error Condition="!Exists('$(VirulePqcRoot)include\openssl\opensslv.h') Or !Exists('$(VirulePqcRoot)lib\libcrypto.lib')"
+           Text="pqc_native: OpenSSL/libcurl are not built for $(Platform) at $(VirulePqcRoot). Run: powershell -ExecutionPolicy Bypass -File third_party\pqc_native\build.ps1" />
+  </Target>
+</Project>

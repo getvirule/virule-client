@@ -202,7 +202,11 @@ inline std::vector<std::wstring> common_names(const CERT_NAME_BLOB& name) {
     std::vector<std::wstring> out;
     CERT_NAME_INFO* info = nullptr;
     DWORD size = 0;
-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_NAME, name.pbData, name.cbData,
+    // ((LPCSTR) 7) is wincrypt.h's X509_NAME, spelled as its value: in the
+    // Client's one translation unit OpenSSL's headers (post-quantum
+    // cryptography, virule/core/pqc) #undef that wincrypt macro on Windows
+    // (openssl/types.h). Same value, same call, in every build.
+    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, ((LPCSTR) 7), name.pbData, name.cbData,
                              CRYPT_DECODE_ALLOC_FLAG, nullptr, &info, &size) || !info) {
         return out;
     }

@@ -134,8 +134,11 @@ not KnownDLLs (bcrypt, crypt32, wintrust, version, wevtapi, winhttp,
 iphlpapi; `client/virule_client.vcxproj`), so a DLL planted beside the exe
 (the Downloads folder, the `%TEMP%` helper copies) is never loaded. The
 `%TEMP%` uninstall helper starts `cmd.exe` and `ping.exe` by their full
-System32 paths. The permanent signed Setup is unchanged; manifest signing and
-a downgrade floor remain open (owner).
+System32 paths. The permanent signed Setup is unchanged. Manifest signing and
+a downgrade floor: a Client built from this source requires both (owner brief
+2026-12-03 item 10; "Signed release manifests" in "Post-quantum
+cryptography" below); the permanent signed Setups and already-installed
+older Clients keep the unsigned-manifest trust.
 
 THE OPERATOR ROLLBACK REACHES INSTALLED DESKTOPS (owner ruling 2026-11-13,
 `VIRULE/docs/scratchpads/OWNER_ROLLBACK_PULLBACK_RULING_2026-11-13.md`; Client 0.9.32). An
@@ -156,19 +159,32 @@ approved one). A lower approved version that does not list the installed
 version is never installed (no arbitrary downgrade), and there is no public
 downgrade control. The list is read STRICTLY (an array of at most 32 strings
 in the version grammar, one `withdrawn` field); anything else withdraws
-nothing and the manifest is still accepted, so a broken list can only fall
-back to the ordinary upgrade rule, never block an update. Every Desktop
+nothing. A Client before the signed manifests still accepts such a manifest,
+so a broken list only falls back to the ordinary upgrade rule there; a
+Client built from this source signs over the list AS IT READ IT, so a list
+the release engine wrote but this Client cannot read exactly fails the
+signature and the manifest is refused like any failed check (the release
+engines write only grammar-valid lists). Every Desktop
 decision site uses the rule: `update_claim` (Settings, the launch check,
 `admin_launch`'s route), the launch handoff's re-check and the Setup
-takeover's "already current" short-circuit. TRUST BOUNDARY: the manifest is
-still an unsigned pointer written by whoever holds the production deploy
-credentials; the Client trusts only the package bytes (pinned release url
-prefix, exact size, exact SHA-256, VIRULE Authenticode). `withdrawn` adds no
-capability to whoever controls the manifest: that party can already make
-`update` true with a higher version string over an older retained package
-(`installed-release.json` records the manifest's version); the list needs an
-exact match of the installed version. Manifest signing and a downgrade floor
-(audit L-24, above) remain open with the owner. Data compatibility is the
+takeover's "already current" short-circuit. TRUST BOUNDARY: for a Client
+built from this source the manifest is no longer an unsigned pointer: it must
+carry VIRULE's hybrid manifest signature (ML-DSA-65 AND Ed25519, by a
+`manifest` key that never lives on a Worker: the release engines sign on the
+owner's machine) over every field the Client uses, `withdrawn` included, and a
+serial no lower than the highest this Client accepted ("Signed release
+manifests" below). An AUTHORIZED rollback is therefore a NEW signed manifest
+with a higher serial naming the older version and its `withdrawn` list
+(`release_rollback.ps1`, `release_staging.ps1 -Stage rollback`): it reaches
+installed Desktops through the ordinary paths exactly as before, and the
+manifest it replaced can never be replayed to undo it. The package bytes keep
+their own gates (pinned release url prefix, exact size, exact SHA-256, VIRULE
+Authenticode). For the permanent signed Setups and Clients before this change
+the manifest is still an unsigned pointer written by whoever holds the deploy
+credentials, and `withdrawn` adds no capability to that party: it can already
+make `update` true with a higher version string over an older retained
+package (`installed-release.json` records the manifest's version); the list
+needs an exact match of the installed version. Data compatibility is the
 rollback's own gate: it refuses unless the target and every withdrawn version
 carry the identical Desktop database schema. A Client before 0.9.32 does not
 read the list; it reaches installed Desktops once the Client updates itself
@@ -225,6 +241,7 @@ in both components).
 | local | `{"type":"admin_launch"}` | virule.exe handing over a user-initiated launch of an out-of-date managed Admin: the client updates first (native "Updating…" card) and launches only the new Admin; a failed update launches the current Admin, never blocking the launch. THE FALLBACK (owner ruling 2026-10-22, for evaluation games built before `assignment_open`, whose "Quit and Open VIRULE" sends `admin_launch`): the update claim is asked first, showing nothing (`admin_install::approved_update_available`, the same claim `admin_update_check` answers, launch context); with NO approved update the Admin is opened or focused as `admin_open` does, with no card (an update in flight is joined; a running Admin is focused at once and, if it was a handing-off virule.exe that exits within 10 s, launched); with a real approved update the behavior is exactly the update-on-launch handoff above |
 | local | `{"type":"assignment_open","assignment_id":"<32 hex>"}` | THE EVALUATION WRAPPER'S Write Evaluation (owner ruling 2026-10-22, `client/assignment_open.hpp`): records an in-memory OPEN INTENT (latest wins; expires after 10 minutes; survives an Admin update relaunch because the Client process stays), bumps the change counter, then opens or focuses the Admin through the `admin_open` path (an update in flight is joined; a running Admin is focused; else it is launched); never the "Updating…" card (virule.exe itself may still run a real approved update-on-launch). Answers `{"type":"assignment_open_started"}`, or `error` (malformed id, Admin not installed or not started); refused while uninstalling and during the self-update drain |
 | local | `{"type":"assignment_open_take"}` | the Admin host taking the open intent (2026-10-22): answers `{"type":"assignment_open_intent","assignment_id":"<32 hex or empty>"}` and clears it |
+| local | `{"type":"qa_hybrid_refresh"}` | THE HYBRID QA CREDENTIAL AT FIRST NEED (2026-12-03, post-quantum; `client/qa_flow.hpp` `hybrid_refresh_now`): a QA build's wrapper that holds no hybrid tester credential but a legacy one asks once; the Client's hybrid QA pass (the one-time rollover, `/v1/qa/credential`) runs now and the answer `{"type":"qa_hybrid_refresh","done":true\|false}` goes when it ends or after six seconds; at most one prompted pass a minute (`"recent":true`). Never a page. No UI |
 | local | `{"type":"uninstall_local"}` | the Apps & Features `--uninstall` launcher forwarding removal to the serving instance, so there is one teardown owner |
 | local | `{"type":"setup_takeover",...}` | Virule-Setup transferring the pending-operation envelope, or its explicit absence (see "The Setup takeover") |
 | local | `{"type":"evidence_status","assignment_id":"<32 hex>"}` | answers `{"type":"evidence_status","assignment_id","counts":{"pending","acknowledged","damaged"},"packages":[{"id","state","simulated","attempts","last_error"}],"truncated":bool}` for one evaluation assignment (see "Evaluation evidence delivery"); a read only, it never delivers; a malformed id answers `error` |
@@ -321,6 +338,294 @@ pushed to pages on this bridge; with none, a running Admin GUI session's
 47611 bridge is asked to deliver it to its pages; only with no page
 anywhere does the minimal native result card appear.
 
+## Post-quantum cryptography (owner brief 2026-12-03, Tier 1, staging only)
+
+Authority: `VIRULE/docs/specs/post-quantum-cryptography.md` (its [OWNER] and
+[IMPL] labels; wire rules W1 to W7), the owner brief and answers in
+`VIRULE/docs/scratchpads/OWNER_PQC_IMPLEMENTATION_BRIEF_2026-12-03.md`. Every
+change below is invisible: no screen, setting, copy or workflow is added, and
+every refusal is an existing failure path.
+
+THE CORE, VENDORED. `third_party/virule_core/include/virule/core/pqc/` is
+v2_mvp's `include/virule/core/pqc/`, byte-identical: OpenSSL 3.5 primitives
+(ML-DSA-65 pure with an empty context, Ed25519 for hybrid documents, SHA-256;
+initialized with `OPENSSL_INIT_NO_LOAD_CONFIG`), strict base64url, the hybrid
+verifier (`vh1.<kid>.<Ed25519>.<ML-DSA-65>`, both signatures required, a key
+TABLE per environment with a purpose per key), `hybrid_keys.hpp` (generated
+by `VIRULE_BACKEND/tools/pqc_tables.mjs`; a staging build holds only the
+staging table, a production build only the production one), the machine's
+ML-DSA sidecar and the hybrid proof. Legacy Ed25519 documents stay on the
+vendored TweetNaCl, unchanged. The Client links OpenSSL 3.5 statically
+(`third_party/pqc_native`, the per-project `VirulePqcNative` opt-in; never the
+Setup).
+In the Client's one translation unit OpenSSL's headers `#undef` wincrypt's
+`X509_NAME`, so `shared/verify_binary.hpp` names that structure type by its
+value `((LPCSTR) 7)` (the same call in every build, the Setup's included).
+
+THE MACHINE'S ML-DSA-65 KEY (`src/shared/machine_pq.hpp`; spec section 4).
+`security\dev_machine_pq.cred` beside `dev_machine.cred`:
+`{version:1, ed25519_public_key, mldsa65_public_key, mldsa65_private_blob}`,
+the seed under DPAPI CurrentUser with `dev_machine.cred`'s install id as the
+entropy. `dev_machine.cred` is never touched (older Desktops, Clients and
+wrappers treat any version but 1 as unusable). Made only for a USABLE
+credential, only when ABSENT (temporary file moved into place without
+replace, re-read after creating or losing the race); a sidecar naming another
+Ed25519 key, or malformed, is set aside as `dev_machine_pq.cred.unusable-<n>`
+(never deleted) and replaced; a DPAPI failure is NEVER a reason to
+regenerate. VIRULE Desktop, this Client and the wrapper share the file.
+`sign_with_proof` makes the legacy Ed25519 signature AND the hybrid proof
+from ONE load of the credential. WITHOUT THE SIDECAR (functional
+preservation; the Desktop's identical rule): a request that exists today and
+only gains a hybrid proof (the QA redemption, the developer key custody) goes
+EXACTLY as today with its legacy proof alone (`sign_with_optional_proof`), and
+the service decides what it can obtain (a legacy-only proof never yields a
+hybrid document); a request that exists only to obtain a hybrid document
+(the rollover, `/v1/qa/credential`, the hybrid evaluator bind and ticket) is
+skipped and tried again later. A missing sidecar is never a new failure.
+
+HYBRID PROOFS (W1): a request keeps every legacy proof field and adds
+`hybrid_proof: {mldsa65_public_key, ed25519_signature, mldsa65_signature}` over
+`virule-dev-hybrid.h1|<ML-DSA fingerprint>|<the route's legacy proof message>`.
+Sent by: the QA redemption (`virule-qa-redeem.v2`), the hybrid QA credential
+request (`virule-qa-credential.v1`), the developer key custody
+(`virule-developer-custody.v1`) and the evaluator's hybrid bind
+(`virule-evaluator-bind.v1`); without the sidecar, the rule above. A body
+carrying one is about 7 KB: the Worker ships first (spec section 12).
+
+HYBRID QA (spec I-5, I-5a, I-7; owner answer 3, OWNER RULING 2026-12-03;
+`src/shared/qa_credential.hpp`, `src/shared/qa_hybrid.hpp`,
+`src/client/qa_flow.hpp`; service half VIRULE_BACKEND `src/v1/qa.ts`). QA
+builds from an updated Desktop verify `virule-qa-tester.h1` credentials ONLY.
+- The redemption sends the hybrid redeem proof (the binding is then hybrid);
+  its answer is still the v2 credential, written to `qa_tester.cred` exactly
+  as before (already-wrapped QA builds read it). Without the sidecar the
+  redemption goes exactly as today, legacy proof only: a legacy binding. The
+  one-time rollover converts only bindings that existed when this machine
+  enrolled (VIRULE_BACKEND `qa.ts` `existedBy`): one made BEFORE the
+  enrollment becomes hybrid once the sidecar works and the rollover is made;
+  one made AFTER it stays legacy until a fresh invitation is redeemed with a
+  working sidecar.
+- THE HYBRID STORE: `security\qa_tester_h1.cred` (v2_mvp
+  `qa_tester_credential` `kH1FileName`, its bytes exactly), a SEPARATE file:
+  `{version:1, form:"h1", credentials:[{organization_id, tester_id,
+  machine_key, machine_mldsa_fpr, bound_utc, signature:"vh1...",
+  organization_name}]}` over `virule-qa-tester.h1|kid|org|tester|machine_key|machine_mldsa_fpr|bound_utc`,
+  written only after it verifies under a `qa` key of this build's table and
+  names this machine's two keys. The legacy store never takes a hybrid entry
+  and the hybrid store never a legacy one (an h1 entry is about 4.6 KB, and
+  shipped wrappers discard the whole legacy file above 64 KB).
+- THE AUTOMATIC PASS (after every redemption, at startup and on the
+  scheduled six-hour cadence, on its own thread; never under an uninstall; a
+  sandboxed run (LOCALAPPDATA redirected) makes only step (2), and only right
+  after its own redemption, never the rollover or the unprompted pass): (1) THE ONE-TIME ROLLOVER while a legacy credential
+  bound to this machine exists: `POST /v1/qa/rollover` `{public_key,
+  mldsa65_public_key, timestamp, ed25519_signature, mldsa65_signature}`, both
+  keys over `virule-machine-rollover.h1|<API host>|<Ed25519 key>|<fpr>|<timestamp>`;
+  `enrolled` is remembered (`client\qa_rollover[.staging].json`, no secret),
+  `409 different_key_enrolled` and `403 rollover_closed` are final and
+  silent, anything else waits on a ladder (1 min, 10 min, 1 h, then 6 h);
+  (2) for every such credential without its hybrid counterpart (same
+  relationship, key, fingerprint and binding instant): `POST
+  /v1/qa/credential` `{organization_id, tester_id, developer_public_key,
+  timestamp, developer_signature, hybrid_proof}`; a refusal means "not hybrid
+  yet" (the developer's Desktop has not rolled over its issuer pin, or the
+  binding is legacy) and the next pass asks again. The v2 credential stays.
+- AT FIRST NEED (so an existing tester never waits up to six hours for the
+  QA panel of a new QA build): a QA build's wrapper that holds no hybrid
+  tester credential but a legacy one sends `{"type":"qa_hybrid_refresh"}`
+  over the local bridge once at launch (v2_mvp wrapper_runtime
+  `local_client_bridge::qa_hybrid_refresh`, WinHTTP, at most eight seconds),
+  this Client runs the pass now (`qa_flow::hybrid_refresh_now`, answers within
+  six seconds; at most one prompted pass a minute), and the wrapper reads
+  `qa_tester_h1.cred` again. No Client or no answer: the launch goes on as
+  before. A sandboxed Client makes only the credential step for it, never the
+  rollover.
+- SUPER ADMIN QA TEST MODE stays legacy-only (an ephemeral key, no sidecar,
+  `qa_tester_test.cred`). The account QA link (`/v1/account/qa/link`) is
+  unchanged: it presents the v2 credential, which every tester keeps.
+
+HYBRID EVALUATION DOCUMENTS (spec I-4; staging only; `src/client/transfers.hpp`
+`ensure_hybrid_chain`, `src/client/main.cpp` AccountTransferService; service
+half VIRULE_BACKEND `src/evaluations/authorize.ts`). After the legacy launch
+chain (the legacy ticket, the legacy bind, `evaluator.cred`, `ticket.json`,
+all unchanged, so already-built evaluation builds keep working), the Client
+binds again WITH the hybrid proof (the service answers only `evaluator.h1`)
+and asks `POST /v1/assignments/<id>/ticket {credential}` for
+`assignment.h1`. Each is written only after it verifies under an `eval` key
+of this build's table and names this computer's two keys, to SEPARATE files:
+`security\evaluator_h1.cred` (`{version:1, form:"h1", evaluator_id,
+machine_key, machine_mldsa_fpr, bound_utc, signature}`) and
+`evaluator\assignments\<id>\ticket_h1.json` (`{version:1, form:"h1",
+assignment_id, evaluator_id, game_uuid, accepted_utc, signature,
+install_path, launch_exe, revision_id}`). Both files ALWAYS carry
+`"version":1` (a number) AND `"form":"h1"`: that pair is the contract the
+wrapper's hybrid readers accept (v2_mvp `evaluation_auth.hpp`
+`parse_credential_h1` / `parse_ticket_h1`), and no legacy reader accepts a
+`vh1.` signature. Wire shapes: VIRULE_BACKEND `docs/API_CONTRACT_V1.md` "THE
+HYBRID LAUNCH CHAIN". The hybrid chain is
+never a reason the legacy chain fails; a failure is logged and the next
+install pass or "verify" (before every launch) tries again. BACK-OFF: after
+a DEFINITIVE answer that the chain is not offered (`503 hybrid_unavailable`
+on either call, what production answers until its hybrid secrets ship, or a
+success that is not a hybrid document this build verifies: a service that
+does not speak the chain) that assignment's hybrid chain is not asked for
+again for a day (`evaluator\assignments\<id>\hybrid_chain_backoff.json`, no
+secret), so a production Client adds at most one request a day per
+assignment, never one per launch. A transient failure (no answer, `401
+clock_skew`, any other 4xx or 5xx, 429) or a missing ML-DSA key sets none and
+is retried at the next pass as before; a success clears it. Evaluation
+builds from the new wrapper read only these files.
+
+ML-DSA-65 DPoP: "VIRULE account", Device key.
+
+SIGNED RELEASE MANIFESTS (owner brief item 10; spec section 7, W5;
+`src/shared/manifest_signature.hpp`, used by `admin_install.hpp` and
+`self_update.hpp` `fetch_manifest`). THE TRUST BOUNDARY: a manifest is no
+longer an unsigned pointer for a Client built from this source. Two members
+are appended after every existing one, `"serial":<integer>` and
+`"signature":"vh1..."`, over
+`virule-admin-manifest.h1|kid|serial|version|url|sha256|size|minimum_client|withdrawn_csv`
+or `virule-client-manifest.h1|kid|serial|version|url|sha256|size|service_url|service_sha256|service_size`
+(launch_policy.hpp `admin_manifest_message_h1` / `client_manifest_message_h1`),
+by a key of purpose `manifest` from this build's own table; the manifest keys
+never live on a Worker (the release engines sign on the owner's machine).
+THE CANONICAL FIELDS: a string is the exact JSON string value the Client's
+first-match scanner reads (no case folding: an upper-case `sha256` is signed
+as served); a number is the decimal of the integer the Client parsed; a field
+the manifest does not carry is empty; `withdrawn_csv` is the Client's parsed
+`withdrawn` list joined by commas in manifest order; the serial is 1 to 18
+digits, no leading zero. Everything the Client USES is inside the message
+(`channel` is never read). DOWNGRADE PROTECTION: the highest serial accepted
+per kind is kept with the SHA-256 of the message it signed in
+`client\manifest_serial_admin[.staging].json` and
+`client\manifest_serial_client[.staging].json` (temporary file, then
+replace); a lower serial is refused, an equal serial only for the identical
+message, a higher one raises the floor. An AUTHORIZED rollback is a new
+signed manifest with a higher serial (above, "The operator rollback"). An
+unsigned manifest, a wrong or unknown key, a key of another purpose or
+environment, a tampered field, a lower serial or an equal serial with a
+different message is refused exactly as a manifest that could not be fetched
+or read is refused today (logged; update-health accounting unchanged; no
+copy). NO DEVELOPMENT SEAM relaxes it: `--admin-manifest-url` and
+`--self-manifest-url` change where the manifest comes from, never whether it
+must be signed, so a loopback harness serves manifests signed by the
+throwaway test key to the NON-SHIPPING PQC test flavor whose table is that
+key's (below; an unsigned test manifest is refused like any other).
+RESIDUAL: the floor lives in the client state
+directory, which every uninstall removes; the permanent signed Setups and
+older Clients keep the unsigned-manifest trust; serving the newest signed
+manifest forever (freeze) is not prevented.
+
+HYBRID POST-QUANTUM TLS, THE NETWORK LAYER (owner brief item 5 and its
+networking requirements; spec section 8; `src/shared/http_client.hpp` over
+`third_party/virule_core/net/hybrid_https.cpp`, v2_mvp's
+`src/core/net/hybrid_https.cpp` byte-identical). Every HTTP call the Client
+makes (manifests, the Admin package and Client binaries, the account
+service, transfers, evidence, QA, usage) goes through ONE transport: libcurl
+8.23.0 over OpenSSL 3.5.10, static, linked through `third_party/pqc_native`
+(`VirulePqcNative=curl` on `virule_client` only; the Service makes no HTTP
+call and does not link it). Each `vclient::http` helper keeps its signature,
+caps and status contract (`status_out` 0 exactly when no response arrived).
+- KEY EXCHANGE: ONE ClientHello offering `X25519MLKEM768` first, then
+  `X25519`, `secp256r1`, `secp384r1` (key shares for the first two); TLS 1.2
+  minimum. The VIRULE API (production and staging) negotiates
+  `X25519MLKEM768`; a classical-only service (GitHub, Microsoft, Google)
+  negotiates classically in that same handshake. After ANY failure there is
+  no second attempt with other groups or versions (no classical retry).
+- TRUST: decided inside the handshake, before a request byte is sent, by the
+  Windows chain engine and SSL policy WinHTTP used (`CertGetCertificateChain`,
+  `CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, AUTHTYPE_SERVER,
+  host)`, fail closed unless `dwError` is 0); OpenSSL's trust store is never
+  consulted; no revocation check, as WinHTTP's default; libcurl's peer and
+  host-name checks stay on.
+- PROXY: the WinHTTP default proxy configuration
+  (`WinHttpGetDefaultProxyConfiguration`, read per request) with WinHTTP's
+  list and bypass rules as measured; environment proxies are ignored.
+- HTTP: WinHTTP's redirect policy (followed unless the helper refuses
+  redirects; https -> http never), escaping, headers and timeouts, measured
+  side by side (v2_mvp `tests/hybrid_tls`). No `openssl.cnf`, `OPENSSL_CONF`
+  or provider module is ever loaded; initialization is on the first request.
+  `SSLKEYLOGFILE` is never honoured: it is hidden from libcurl's one-time
+  init (then restored in both environments) and no TLS context carries a
+  key-log callback.
+- THE SETUP KEEPS WINHTTP: `setup/virule_setup.vcxproj` alone defines
+  `VIRULE_SETUP_WINHTTP_TRANSPORT`, which selects
+  `src/shared/http_client_winhttp.hpp`, the pre-migration helpers verbatim
+  (the Setup's preprocessed `http_client.hpp` is identical to before), and
+  the Setup never links `pqc_native`. The permanent signed Setups are not
+  rebuilt.
+- TIMEOUTS, measured side by side: reaching the server keeps WinHTTP's
+  resolve and connect bounds exactly (a dead address fails as soon as
+  WinHTTP's did); a server that never answers is given up the receive
+  timeout + 3 s later (WinHTTP: 0 to 3 s after it), never sooner; a server
+  that never answers the ClientHello at resolve + connect + receive.
+- RESIDUALS: no NTLM/Negotiate proxy authentication (WinHTTP's helpers had
+  none either; a 407 surfaces as before); a network or server intolerant of
+  the larger hybrid ClientHello fails like any connection failure (sampled
+  2026-12-03: the VIRULE API, GitHub and its asset CDN, Google and Microsoft
+  endpoints never were; badssl.com's test server reset about one hybrid
+  handshake in four).
+Units: `tests\transfers`, `tests\usage`, `tests\evidence` and
+`tests\launcher` build the helpers over the transport against loopback
+services.
+
+WHAT STAYS CLASSICAL HERE (spec section 9): the Client uninstall
+authorization (`virule-client-uninstall.v1`; a hybrid form needs a site and a
+bridge frame-cap change; deferred), the usage check-in (`virule-checkin.v1`),
+the runtime report, the machine proofs of the evaluation routes
+(`x-virule-machine-*`) and the developer machine bind, the account QA link,
+Authenticode, and the permanent signed Setups (never rebuilt or re-cut).
+
+INTENDED MANIFEST BEHAVIOUR (the orchestrator's ruling of 2026-12-03, to be
+recorded in spec section 7; the regression harnesses expect it): (1) a
+`withdrawn` list this Client cannot read exactly makes the WHOLE manifest
+refused (its signature covers the list as the Client reads it), where an
+unsigned-era Client withdrew nothing and accepted the manifest; (2) serving
+a manifest with a LOWER serial than one already accepted (toggling back, a
+replay) is refused: an authorized rollback is always a NEW signed manifest
+with a higher serial.
+
+THE PQC TEST FLAVOR (NON-SHIPPING; `tests\pqc_test_build\build.ps1`,
+`src\shared\hybrid_table.hpp`, `Directory.Build.props/.targets`). The
+regression harnesses that serve manifests need a Client that verifies a key
+they hold, and no development seam relaxes the signature. So
+`/p:VIRULE_ENV=Staging /p:VIRULE_PQC_TEST=1` (an error without Staging, and
+for the Setup) compiles `VIRULE_TEST_HYBRID_KEYS`, which swaps this build's
+hybrid table for a throwaway TEST table generated next to the build
+(`build\pqc-test-gen\`, git-ignored: `pqc_test_hybrid_keys.hpp`, the test
+registry and the test private keys; kids `s-<purpose>-9001`; never in
+source, never in VIRULE_SECURITY) and writes to its own leaf,
+`build\Release\x64\pqc-test\`. Nothing that ships reads that leaf (the
+release engines and both publishers read `build\Release\x64\` and
+`staging\` only), and the test client carries the text
+`VIRULE-PQC-TEST-HYBRID-KEYS-NEVER-RELEASE`, which `helpers\publish.ps1` and
+`helpers\publish_staging_client.ps1` refuse in any binary; a production
+build cannot compile the define at all. The harnesses sign what they serve
+with the release engines' own signer through its test seams only
+(`tools\pqc_test_sign.mjs` -> `v2_mvp\helpers\hybrid_sign.mjs --key
+--registry --test-urls loopback`; the signer refuses a loopback url for any
+key a shipped registry names). Every change of what a harness serves is a
+new publication (a higher serial); the same content is the same signed text.
+
+Units (each `tests\<name>\run_tests.bat [outdir]`, OpenSSL from
+`third_party\pqc_native` or v2_mvp's): `pqc_manifest` (valid, unsigned, every
+field tampered, wrong purpose, unknown key, one component wrong, lower serial,
+equal serial same and different, the authorized rollback and the replay of
+what it replaced, production and staging builds, and the PQC test flavor
+against manifests `hybrid_sign.mjs` signed), `qa_trigger` (the first-need
+pass: bound and once a minute), `qa_hybrid` (the h1 store's
+bytes, h1 and legacy acceptance, the rollover's shape and outcomes, the
+credential request and what is stored), `pqc_identity` (the sidecar with real
+DPAPI and its failure rules, the hybrid proof and the rollover verified with
+OpenSSL, the ML-DSA DPoP device key and proof verified with OpenSSL, the
+EdDSA proof unchanged), `eval_hybrid` (the hybrid chain beside the unchanged
+legacy one, and its one-day back-off), `developer_custody` (the hybrid
+custody). The manifest-serving harnesses in `tools\` (`rollback_pullback_test`,
+`client_requirement_test`, `p2_recovery_test`, `self_update_test`,
+`residency_test`) run the PQC test flavor by default; each takes over the
+machine's installed Client (it asks it to leave port 47612 and starts it
+again), so each needs the owner's go-ahead.
+
 ## VIRULE account (2026-10-15, staging; `src/client/account.hpp`, `src/shared/account_store.hpp`)
 
 The Client is the ONE owner of persistent desktop authentication; the Admin
@@ -355,7 +660,26 @@ allowed origin, gets `error`). Service side: `VIRULE_BACKEND/docs/ACCOUNTS.md`.
   makes a new one, so a second person signing in here never shares a key or
   an authorization with the first, and an authorization an offline sign-out
   could not revoke is left bound to a key that no longer exists. A device
-  key is never created while signed out.
+  key is never created while signed out. ML-DSA-65 DPoP (owner brief
+  2026-12-03 item 4; post-quantum spec section 10): every NEW session's key
+  is ML-DSA-65, in the sidecar device file `security\account_device_pq.cred`
+  (`{version:1, alg:"ML-DSA-65", public_key:<base64url 1952 bytes>,
+  private_blob:<DPAPI of the 32-byte seed>}`, entropy
+  `virule-account-device-mldsa65.v1`; `.staging` names in staging builds),
+  and its proofs carry `alg:"ML-DSA-65"` and `jwk:{kty:"AKP",
+  alg:"ML-DSA-65", pub}` (RFC 9449 with RFC 9964; pure ML-DSA, empty
+  context). `account_device.cred`'s format is untouched. The session records
+  its key's algorithm (`device_alg` in `account.dat`): a session saved before
+  has none and keeps its Ed25519 key until it ends (RFC 9449 defines no key
+  change within a session). A sign-in started while signed out makes its key
+  in memory and writes it durably only once the token exchange succeeded,
+  BEFORE the session that names it, so a cancelled or failed sign-in changes
+  nothing; it then removes an Ed25519 key left from an earlier session. A
+  sign-in started while a session is held keeps that session's key, as
+  before. Every sign-out removes both files. A proof that cannot be made goes
+  as an empty `DPoP` header, exactly as before, for both algorithms (the
+  service refuses it, the session ends, and the next sign-in makes a new
+  key).
 - Session: `client\account.dat` (DPAPI, entropy `virule-account-session.v1`):
   the rotating refresh token plus the last snapshot. The access token lives
   in memory only. Staging builds use `.staging` file names.
@@ -515,8 +839,21 @@ allowed origin, gets `error`). Service side: `VIRULE_BACKEND/docs/ACCOUNTS.md`.
   the full rule); a key
   never placed in custody, or anonymous use, keeps exactly its own
   authority.
+  HYBRID CUSTODY (owner brief 2026-12-03 items 9 and 14; post-quantum spec
+  I-6, W1; service half VIRULE_BACKEND `src/auth/oauth.ts`, migration 0040):
+  the same request carries `hybrid_proof` (this computer's Ed25519 key AND its
+  ML-DSA-65 sidecar key over `virule-dev-hybrid.h1|<fpr>|<the custody
+  message>`), so the account also holds the HYBRID identity, the only custody
+  that lets one hybrid identity act for another's hybrid pins; the answer adds
+  `hybrid_custody`. The record keeps the fingerprint that was answered
+  (`mldsa`): an entry an earlier Client settled with the legacy proof alone is
+  proven once more, hybrid; a replaced sidecar is proven again; a 200 without
+  `hybrid_custody` settles the legacy custody and retries the hybrid one on
+  the ladder. Without the sidecar (DPAPI, disk) the request goes exactly as
+  today, legacy proof only, and the entry is proven once more, hybrid, when a
+  later pass finds the sidecar.
   Units: `tests/developer_custody` (message bytes, body, the record, every
-  gate, 409, the ladder).
+  gate, 409, the ladder, the hybrid custody).
 - Development seam: `--account-endpoint=http(s)://127.0.0.1:<port>` (loopback
   only; honored only in a staging build or a sandboxed run, Development
   command-line seams) points the service and site at a test server and replaces opening the
@@ -561,7 +898,15 @@ env-resolved `%LOCALAPPDATA%` is not the OS-known per-user folder, so a
 sandboxed harness run can never capture the real machine's registration.
 The check fails open on a shell API failure (a real install never loses
 its registration to a hiccup) and removal paths are deliberately
-unguarded. The Admin no longer takes
+unguarded. The shell is asked with `KF_FLAG_DONT_VERIFY` (2026-12-03, as
+the Desktop's copy in v2_mvp core `environment_redirect.hpp`): it builds
+the folder from `%USERPROFILE%\AppData\Local` with the process's own
+USERPROFILE, so a harness that redirected USERPROFILE as well made the call
+fail and the check fail open; with the flag it answers either way
+(`tests\environment`, both variables redirected in a child process).
+RESIDUAL: a sandbox that sets LOCALAPPDATA to exactly its redirected
+`%USERPROFILE%\AppData\Local` (or only USERPROFILE) still reads as real.
+The Admin no longer takes
 the scheme back on every GUI launch: it prefers the installed client, heals
 a registration that names neither, and registers itself only when no client
 is installed. Both still handle `qa/verify` identically, so QA works
@@ -1014,7 +1359,8 @@ The LATEST release is the approved release. Setup follows
 `releases/latest/download/manifest.json`; the site links
 `releases/latest/download/Virule-Setup.exe`; publishing a new release is
 the act that moves the pointer. Direct asset URLs only (they redirect
-https to https onto GitHub's CDN; WinHTTP follows that by default), never
+https to https onto GitHub's CDN; the Setup's WinHTTP and the Client's
+transport, which keeps WinHTTP's redirect policy, both follow that), never
 the human release page.
 
 The manifest is minimal and secret-free:
@@ -1072,7 +1418,9 @@ and service, signs both, runs this publisher with the canonical Setup
 (never rebuilt), then re-downloads the published Setup and checks it is
 the pinned, signed binary. A commit or push here deploys nothing.
 GitHub is a HOST, not a trust anchor: everything a user runs is still
-gated by the manifest hash plus the VIRULE Authenticode identity below.
+gated by the manifest hash plus the VIRULE Authenticode identity below, and
+a Client built from this source also requires the manifest's own hybrid
+signature and serial ("Signed release manifests").
 
 ## Client self-update (v0.7.0)
 
@@ -1088,8 +1436,12 @@ TRUST IS SETUP'S, REUSED EXACTLY: the LATEST getvirule/virule-client
 release's `manifest.json`, url pinned to that repository's
 `releases/download/` prefix, exact declared size, exact SHA-256 (never
 waived), Authenticode + `CN=Heath Michaels` - re-verified IN FULL by the
-helper immediately before the swap. Dev seams mirror Setup's:
-`--self-manifest-url=` (loopback only) relaxes only the repository pin,
+helper immediately before the swap. PLUS, unlike Setup, the manifest's own
+hybrid signature over every field used (the client's and the service's) and
+a serial no lower than the highest this Client accepted ("Signed release
+manifests"); a refusal is the check's ordinary failure. Dev seams mirror Setup's:
+`--self-manifest-url=` (loopback only) relaxes only the repository pin (never
+the manifest signature),
 `--dev-unsigned` waives only the signature gates; both are honored only in a
 staging build or a sandboxed run (Development command-line seams).
 
@@ -1615,14 +1967,17 @@ or launched. `src/client/admin_install.hpp` is the whole implementation.
 THE APPROVED MANIFEST lives at
 `https://virule.app/client/admin-manifest.json` (no-store; the
 VIRULE_BACKEND Worker serves it):
-`{version, channel, url, sha256, size, minimumClientVersion}`. virule.app
+`{version, channel, url, sha256, size, minimumClientVersion, withdrawn?}`
+followed by the appended `serial` and `signature` this Client requires
+("Signed release manifests"; `channel` is not signed and never read). virule.app
 decides which Admin release is approved; the package bytes live on the
 `getvirule/virule-overlay-releases` GitHub Release
 (`Virule-v<version>.zip`, the folder contents at the zip root, generated
 and verified by `helpers/publish_admin.ps1`). The manifest url is pinned
 to that repository's `releases/download/` prefix. Dev seams mirror
 Setup's: `--admin-manifest-url=` points the approved-manifest fetch
-at a loopback server and relaxes only the repository pin; `--dev-unsigned`
+at a loopback server and relaxes only the repository pin (never the
+manifest signature or serial); `--dev-unsigned`
 waives only the signature gates; both are honored only in a staging build
 or a sandboxed run (Development command-line seams).
 
@@ -1852,7 +2207,12 @@ restart), then a blocked wait on `Local\VIRULE.Transfers.Wake` (the Admin
 host signals it after packaging a build or writing an install), the
 earliest retry, or its stop event. An uninstall pauses it. It moves every
 job under `%LOCALAPPDATA%\VIRULE\transfers\<job id>\job.json` whose stage is
-the Client's, one at a time:
+the Client's, one at a time. A job record is written atomically (temp file,
+then a replace), and the replace fails while any reader has the record open
+(the bridge's `transfer_status`, the Admin, an antivirus scan); every
+record write is therefore tried again for about a second until it lands
+(`transfers.hpp` `write_job_record`, 2026-12-03), and one that still fails is
+logged, never dropped silently:
 
 - `upload` (Build for Evaluation; the Admin host hands it over as
   `packaged`): FIRST THE CLIENT'S OWN VERIFICATION (`verifying`; owner brief

@@ -64,10 +64,13 @@
 #include "shared/json_scan.hpp"
 #include "shared/logging.hpp"
 #include "shared/machine_identity.hpp"
+#include "shared/machine_pq.hpp"
 #include "shared/paths.hpp"
 #include "shared/qa_credential.hpp"
 #include "virule/core/dev_machine_proof.hpp"
 #include "virule/core/launch_policy.hpp"
+#include "virule/core/pqc/base64url.hpp"
+#include "virule/core/pqc/openssl_crypto.hpp"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -194,11 +197,25 @@ inline bool same(const std::string& a, const std::string& b) {
     return d == 0;
 }
 
-/** RFC 9449 DPoP proof, EdDSA over the device key. `ath` = b64url(SHA-256(access token)). */
+/** The JOSE header of a DPoP proof by `key` (RFC 9449): EdDSA over an
+ *  Ed25519 OKP key (sessions made before ML-DSA DPoP), or ML-DSA-65 over an
+ *  AKP key carrying exactly kty, alg and pub (RFC 9964; post-quantum spec
+ *  section 10; VIRULE_BACKEND src/auth/dpop.ts). */
+inline std::string dpop_header(const store::DeviceKey& key) {
+    if (key.mldsa) {
+        return std::string("{\"typ\":\"dpop+jwt\",\"alg\":\"ML-DSA-65\",\"jwk\":{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"pub\":\"") +
+            virule::core::pqc::b64url::encode(key.mldsa_pub) + "\"}}";
+    }
+    return std::string("{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"") +
+        b64url(key.pk, 32) + "\"}}";
+}
+
+/** RFC 9449 DPoP proof by the session's device key (EdDSA, or ML-DSA-65 for
+ *  a session made since; dpop_header). `ath` = b64url(SHA-256(access
+ *  token)). "" when the proof cannot be made. */
 inline std::string dpop_proof(const store::DeviceKey& key, const char* method, const std::string& url,
                               const std::string& access_token = "") {
-    const std::string x = b64url(key.pk, 32);
-    const std::string header = std::string("{\"typ\":\"dpop+jwt\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"") + x + "\"}}";
+    const std::string header = dpop_header(key);
     std::string payload = std::string("{\"jti\":\"") + random_b64url(16) + "\",\"htm\":\"" + method +
         "\",\"htu\":\"" + url + "\",\"iat\":" + std::to_string((long long)time(nullptr));
     if (!access_token.empty()) {
@@ -208,6 +225,15 @@ inline std::string dpop_proof(const store::DeviceKey& key, const char* method, c
     }
     payload += "}";
     const std::string signing_input = b64url(header) + "." + b64url(payload);
+    if (key.mldsa) {
+        // ML-DSA-65, pure, empty context (RFC 9964): the raw 3309-byte signature.
+        std::vector<unsigned char> sig;
+        if (!virule::core::pqc::mldsa65_sign(key.seed, reinterpret_cast<const unsigned char*>(signing_input.data()),
+                                             signing_input.size(), sig)) {
+            return "";
+        }
+        return signing_input + "." + b64url(sig.data(), sig.size());
+    }
     unsigned char sig[64];
     dmp::detail::sign_detached(key.seed, key.pk,
         reinterpret_cast<const unsigned char*>(signing_input.data()), signing_input.size(), sig);
@@ -249,6 +275,10 @@ inline Reply call(const wchar_t* method, const char* method_a, const std::string
     const std::string url = e.origin + path;
     std::wstring headers;
     const std::string proof = dpop_proof(key, method_a, url, access_token);
+    // A proof that cannot be made goes as an empty header, exactly as before
+    // (the service refuses it and the session ends: the person signs in again
+    // with a new device key, never stranded on an unusable one). The same for
+    // an EdDSA and an ML-DSA-65 session.
     headers += L"DPoP: " + widen(proof) + L"\r\n";
     if (!access_token.empty()) headers += L"Authorization: DPoP " + widen(access_token) + L"\r\n";
     if (!form_body.empty()) {
@@ -317,6 +347,19 @@ inline void ensure_loaded_locked(State& s) {
         s.session = saved;
         s.signed_in = true;
     }
+}
+
+/** THE SESSION'S DEVICE KEY (shared/account_store.hpp): the ML-DSA-65 key of
+ *  a session made since ML-DSA DPoP, the Ed25519 key of one saved before
+ *  (it keeps that key until it ends). Never called holding st().m. */
+inline bool session_device_key(store::DeviceKey& key) {
+    bool mldsa = false;
+    {
+        std::lock_guard<std::mutex> lock(st().m);
+        ensure_loaded_locked(st());
+        mldsa = st().session.device_alg == store::kAlgMlDsa65;
+    }
+    return store::device_key(key, mldsa);
 }
 
 /** Forget the account on this installation: the session (refresh token,
@@ -568,7 +611,22 @@ inline void deliver_custody_locked(const store::DeviceKey& key, const std::strin
     dc::Deps d;
     d.file = paths::client_state_dir().empty() ? std::filesystem::path() : paths::client_state_dir() / dc::kFileName;
     d.machine_key = [] { return machine_identity::public_key_hex(); };
-    d.sign_hex = [](const std::string& m) { return machine_identity::sign_hex(m); };
+    // HYBRID CUSTODY (post-quantum spec I-6, W1): the legacy proof and the
+    // hybrid proof from one load of the credential (shared/machine_pq.hpp);
+    // without the sidecar, exactly today's legacy proof alone.
+    d.fingerprint = [] {
+        std::string fpr;
+        return machine_pq::ensure_sidecar(&fpr) == machine_pq::Status::Ok ? fpr : std::string();
+    };
+    d.sign_hybrid = [](const std::string& m, dc::HybridSigned& out) {
+        machine_pq::Signed s;
+        if (machine_pq::sign_with_optional_proof([&](const std::string&) { return m; }, s) != machine_pq::Status::Ok) return false;
+        out.machine_key = s.public_key_hex;
+        out.signature = s.legacy_signature;
+        out.member = s.hybrid_member;
+        out.fingerprint = s.fingerprint;
+        return true;
+    };
     d.host = narrow(api_endpoint().host);
     d.now = (std::int64_t)time(nullptr);
     d.log = [](const std::string& t) { log::client(t); };
@@ -599,7 +657,7 @@ inline void confirm_now() {
         if (!st().signed_in) return; // never make a device key while signed out
     }
     store::DeviceKey key;
-    if (!store::device_key(key)) return;
+    if (!session_device_key(key)) return;
     std::lock_guard<std::mutex> tl(token_mutex());
     deliver_appearance_locked(key, false);
     deliver_enrollment_locked(key);
@@ -822,8 +880,19 @@ inline void finish_flow(unsigned long long id, const char* error) {
 }
 
 inline void run_flow(unsigned long long id) {
+    // A NEW SESSION gets a NEW ML-DSA-65 device key (post-quantum spec
+    // section 10), held in memory until its token exchange succeeds: a
+    // cancelled or failed sign-in writes nothing and changes nothing. A
+    // sign-in started while a session is held keeps that session's key, as
+    // before (no key change under a live session).
+    bool fresh = false;
+    {
+        std::lock_guard<std::mutex> lock(st().m);
+        ensure_loaded_locked(st());
+        fresh = !st().signed_in;
+    }
     store::DeviceKey key;
-    if (!store::device_key(key)) { finish_flow(id, "device_key"); return; }
+    if (fresh ? !store::new_session_key(key) : !session_device_key(key)) { finish_flow(id, "device_key"); return; }
 
     const std::string verifier = random_b64url(32);
     const std::string state = random_b64url(24);
@@ -879,6 +948,8 @@ inline void run_flow(unsigned long long id) {
     const Reply tok = call(L"POST", "POST", "/v1/oauth/token",
         "grant_type=authorization_code&client_id=" + std::string(kClientId) + "&code=" + form_escape(cb.code) +
         "&code_verifier=" + verifier + "&redirect_uri=" + form_escape(redirect), key);
+    // The new session's key is on disk BEFORE the session that names it.
+    const bool key_kept = tok.status != 200 || !fresh || store::persist_device_pq(key);
     {
         std::lock_guard<std::mutex> lock(st().m);
         if (tok.status != 200) {
@@ -886,9 +957,19 @@ inline void run_flow(unsigned long long id) {
             st().last_error = tok.status == 0 ? "offline" : "service";
             return;
         }
+        if (!key_kept) {
+            log::client("account: the new device key could not be written");
+            st().phase = Phase::idle;
+            st().last_error = "device_key";
+            return;
+        }
         st().session = store::Session{};
+        st().session.device_alg = key.mldsa ? store::kAlgMlDsa65 : "";
         if (!apply_tokens(st(), tok.body)) { st().phase = Phase::idle; st().last_error = "bad_answer"; return; }
         st().loaded = true;
+        // An Ed25519 device key left from an earlier session belongs to no
+        // session now (THE DEVICE KEY BELONGS TO ONE AUTHORIZATION).
+        if (fresh) store::remove_eddsa_device_key();
         // signed_in flips only once the account is known (below), so the
         // Admin never shows a signed-in state with no identity in it.
     }
@@ -969,7 +1050,7 @@ inline std::string open_settings() {
     std::string token;
     if (signed_in) {
         store::DeviceKey key;
-        if (store::device_key(key)) {
+        if (session_device_key(key)) {
             std::lock_guard<std::mutex> tl(token_mutex());
             std::string at;
             if (access_token_locked(key, at)) {
@@ -1130,7 +1211,7 @@ inline std::string sign_out(bool quick = false) {
         ensure_loaded_locked(st());
         if (st().signed_in) rt = st().session.refresh_token;
     }
-    if (!rt.empty() && store::device_key(key)) {
+    if (!rt.empty() && session_device_key(key)) {
         std::lock_guard<std::mutex> tl(token_mutex());
         (void)call(L"POST", "POST", "/v1/oauth/revoke",
             "client_id=" + std::string(kClientId) + "&token=" + form_escape(rt), key, "", quick);
@@ -1181,7 +1262,7 @@ inline std::string set_appearance(const std::string& message) {
             if (!st().signed_in) return;
         }
         store::DeviceKey key;
-        if (!store::device_key(key)) return;
+        if (!session_device_key(key)) return;
         std::lock_guard<std::mutex> tl(token_mutex());
         deliver_appearance_locked(key, true);
     }).detach();
@@ -1198,7 +1279,7 @@ inline std::string link_qa() {
         if (!st().signed_in) return "{\"type\":\"account_link_qa\",\"ok\":false}";
     }
     store::DeviceKey key;
-    if (!store::device_key(key)) return "{\"type\":\"account_link_qa\",\"ok\":false}";
+    if (!session_device_key(key)) return "{\"type\":\"account_link_qa\",\"ok\":false}";
     const auto entries = qa_credential::load(paths::security_dir());
     const std::string my_machine = machine_identity::public_key_hex();
     std::lock_guard<std::mutex> tl(token_mutex());
@@ -1289,7 +1370,7 @@ inline bool transfer_headers(const char* method, const std::string& path, std::w
         if (!st().signed_in) return false;
     }
     store::DeviceKey key;
-    if (!store::device_key(key)) return false;
+    if (!session_device_key(key)) return false;
     std::lock_guard<std::mutex> tl(token_mutex());
     std::string at;
     if (retry_refresh) {
@@ -1399,7 +1480,7 @@ inline std::string api_call(const std::string& message) {
     // replaces the key with the session), so the proof and the token below
     // are one account's.
     store::DeviceKey key;
-    if (!store::device_key(key)) return relay::failure("signed_out");
+    if (!session_device_key(key)) return relay::failure("signed_out");
     std::string at;
     if (!access_token_locked(key, at)) return no_token();
     Reply r = call(wm, method.c_str(), path, body, key, at);
