@@ -165,15 +165,15 @@ function Test-PublicAsset([string]$url, [string]$expectedSha, [string]$label) {
     # served from GitHub's CDN with its previous bytes for a short while after
     # the upload (observed 2026-12-04: the re-download right after the upload
     # returned the old manifest; 20 s later the new one). Wrong bytes are
-    # therefore re-read for a bounded propagation window (12 x 5 s) before the
+    # therefore re-read for a bounded propagation window (36 x 5 s, a new connection each round) before the
     # publish fails; the gate itself is unchanged: only the exact bytes pass.
     $h = ''
-    for ($round = 1; $round -le 12; $round++) {
+    for ($round = 1; $round -le 36; $round++) {
         $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
         for ($i = 1; $i -le 5; $i++) {
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -Headers @{ 'Cache-Control' = 'no-cache'; 'Pragma' = 'no-cache' } | Out-Null
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -DisableKeepAlive -Headers @{ 'Cache-Control' = 'no-cache'; 'Pragma' = 'no-cache' } | Out-Null
                 break
             } catch {
                 if ($i -eq 5) { Fail "$label not downloadable from $url ($($_.Exception.Message))" }
@@ -183,7 +183,7 @@ function Test-PublicAsset([string]$url, [string]$expectedSha, [string]$label) {
         $h = Sha256 $tmp
         Remove-TempPath $tmp
         if ($h -eq $expectedSha) { break }
-        Write-Host "--    $label at $url still serves other bytes (round $round of 12); waiting for propagation"
+        Write-Host "--    $label at $url still serves other bytes (round $round of 36); waiting for propagation"
         Start-Sleep -Seconds 5
     }
     if ($h -ne $expectedSha) { Fail "$url served wrong bytes (got=$h expected=$expectedSha)" }
