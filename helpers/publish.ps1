@@ -181,7 +181,7 @@ function Verify-PublicAsset([string]$url, [string]$expectedSha, [string]$label) 
         $tmp = Join-Path $stageDir ("verify_" + [IO.Path]::GetRandomFileName())
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -Headers @{ 'Cache-Control' = 'no-cache'; 'Pragma' = 'no-cache' } | Out-Null
         } catch {
             Fail "$label not downloadable from $url ($($_.Exception.Message))"
         }

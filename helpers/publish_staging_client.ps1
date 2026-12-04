@@ -173,7 +173,7 @@ function Test-PublicAsset([string]$url, [string]$expectedSha, [string]$label) {
         for ($i = 1; $i -le 5; $i++) {
             try {
                 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp | Out-Null
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -Headers @{ 'Cache-Control' = 'no-cache'; 'Pragma' = 'no-cache' } | Out-Null
                 break
             } catch {
                 if ($i -eq 5) { Fail "$label not downloadable from $url ($($_.Exception.Message))" }
