@@ -6,7 +6,7 @@
 // gate always holds; --dev-unsigned (where used) waives only signatures,
 // exactly Virule-Setup's seam.
 //
-//   pre-suite (node tools/self_update_test.mjs pre [--skip=F]; --skip=F leaves
+//   pre-suite (node tools/self_update_test.mjs pre [--skip=F] [--only=F]; --skip=F leaves
 //   out F, the one scenario that sets the REAL uninstall latch):
 //     A  startup check never blocks the bridge (dead manifest host)
 //     B  installed == approved: no download, no restart
@@ -56,6 +56,10 @@ const argOf = (name) => {
 // the REAL HKCU uninstall latch, which the machine's own VIRULE Service reads
 // (it stands down), so a run on a machine with a production install skips it.
 const SKIP = new Set((argOf("skip") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean));
+// --only=F[,...]: run just these pre-suite scenarios (the Windows 11 QA
+// laptop runs F alone, in a Windows user with no VIRULE installed).
+const ONLY = new Set((argOf("only") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean));
+const want = (letter) => (ONLY.size === 0 || ONLY.has(letter)) && !SKIP.has(letter);
 
 let pass = 0;
 let fail = 0;
@@ -355,6 +359,7 @@ async function preSuite() {
   await startServer();
 
   // A. startup check never blocks the bridge (dead manifest host).
+  if (want("A")) {
   console.log("A. startup check does not block startup");
   await resetSandbox(BUILD_EXE);
   {
@@ -371,8 +376,12 @@ async function preSuite() {
       helloAt > 0 && helloAt <= 3500, `${helloAt}ms`);
     await shutdownServingClient();
   }
+  } else {
+    console.log("A. not selected (--only/--skip)");
+  }
 
   // B. installed == approved: no download, no restart.
+  if (want("B")) {
   console.log("B. no update when installed == approved");
   await resetSandbox(BUILD_EXE);
   {
@@ -385,12 +394,16 @@ async function preSuite() {
     check("client still serving the same version", await helloVersion() === buildVersion);
     await shutdownServingClient();
   }
+  } else {
+    console.log("B. not selected (--only/--skip)");
+  }
 
   // E. busy client defers the swap.
   // E, F and G serve an UPGRADE (9.9.x): the self-update never downgrades
   // (src/client/self_update.hpp), and the 0.7.9x these scenarios were written
   // with (client 0.7.0) became a downgrade once the client passed 0.7.99, so
   // nothing staged and E and G failed (found 2026-12-04).
+  if (want("E")) {
   console.log("E. busy client defers the actual swap (staging is fine)");
   await resetSandbox(BUILD_EXE);
   {
@@ -415,10 +428,13 @@ async function preSuite() {
     page.end();
     await shutdownServingClient();
   }
+  } else {
+    console.log("E. not selected (--only/--skip)");
+  }
 
   // F. explicit uninstall wins over a staged update.
-  if (SKIP.has("F")) {
-    console.log("F. SKIPPED (--skip=F): it sets the real HKCU uninstall latch");
+  if (!want("F")) {
+    console.log("F. not selected (--only/--skip; F sets the real HKCU uninstall latch)");
   } else {
   console.log("F. uninstall latch discards the staged update");
   await resetSandbox(BUILD_EXE);
@@ -447,6 +463,7 @@ async function preSuite() {
   }
 
   // G. swap failure: the live exe is locked; known-good client restored.
+  if (want("G")) {
   console.log("G. swap failure restores the known-good client, no loop");
   await resetSandbox(BUILD_EXE);
   {
@@ -473,8 +490,12 @@ async function preSuite() {
     try { locker.kill(); } catch {}
     await shutdownServingClient();
   }
+  } else {
+    console.log("G. not selected (--only/--skip)");
+  }
 
   // H. the new client never becomes healthy: deterministic rollback.
+  if (want("H")) {
   console.log("H. unhealthy new client rolls back to known-good");
   await resetSandbox(BUILD_EXE);
   {
@@ -500,6 +521,9 @@ async function preSuite() {
     check("no re-download of the failed version",
       countLog("staged and verified") === 1, `${countLog("staged and verified")}`);
     await shutdownServingClient();
+  }
+  } else {
+    console.log("H. not selected (--only/--skip)");
   }
 }
 

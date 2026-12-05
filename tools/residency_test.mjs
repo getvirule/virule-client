@@ -45,8 +45,9 @@
 // that key's (tests\pqc_test_build\build.ps1, build\Release\x64\pqc-test\).
 // A build from this source refuses an unsigned manifest, so another build
 // can only be pointed at with --exe= when it carries the same test table.
-// The Setup scenarios still run build\Release\x64\Virule-Setup.exe (the
-// Setup reads the same manifest and ignores the two appended members).
+// The Setup scenarios run the permanent signed STAGING Setup
+// (build\Release\x64\staging\Virule-Setup.exe, or --setup=<path>); it reads the
+// same manifest and ignores the two appended members.
 //
 // Run: node tools/residency_test.mjs   (the PQC test build and a Release x64 Setup must exist)
 
@@ -66,7 +67,10 @@ const BUILD = path.join(repo, "build", "Release", "x64");
 requireTestBuild();
 const BUILD_CLIENT = TEST_CLIENT;
 const BUILD_SERVICE = TEST_SERVICE;
-const BUILD_SETUP = path.join(BUILD, "Virule-Setup.exe");
+// The Setup scenario runs a permanent signed Setup: the STAGING one by default
+// (staging endpoints; the QA laptop is a staging machine), or --setup=<path>.
+const setupArg = process.argv.find((a) => a.startsWith("--setup="));
+const BUILD_SETUP = setupArg ? path.resolve(setupArg.slice(8)) : path.join(BUILD, "staging", "Virule-Setup.exe");
 const SANDBOX = path.join(os.tmpdir(), "virule-residency-test-sandbox");
 const ROOT = path.join(SANDBOX, "root");
 const INSTALL = path.join(ROOT, "Programs", "VIRULE");
