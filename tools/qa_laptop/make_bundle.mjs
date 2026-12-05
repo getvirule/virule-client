@@ -141,10 +141,14 @@ for (const [src, rel] of top) {
   if (sha(path.join(OUT, rel)) !== sha(src)) fail("copy mismatch: " + rel);
   manifest.push(`${sha(path.join(OUT, rel))}  ${rel}`);
 }
-let commit = "";
-try { commit = execFileSync("git", ["-C", client, "rev-parse", "--short", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] }).toString().trim(); } catch { /* none */ }
+let commit = "", tree = "(tree state unknown)";
+try {
+  commit = execFileSync("git", ["-C", client, "rev-parse", "--short", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  const dirty = execFileSync("git", ["-C", client, "status", "--porcelain"], { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  tree = dirty ? "(with uncommitted changes)" : "(clean tree)";
+} catch { /* none */ }
 fs.writeFileSync(path.join(OUT, "BUNDLE.txt"),
-  `VIRULE staging QA laptop bundle\nmade ${new Date().toISOString()} from virule-client ${commit || "(unknown)"} (with uncommitted changes)\n` +
+  `VIRULE staging QA laptop bundle\nmade ${new Date().toISOString()} from virule-client ${commit || "(unknown)"} ${tree}\n` +
   `test Client ${version} (NON-SHIPPING PQC test build; throwaway test key ${testKey.kid})\n\nsha256 of every file:\n` + manifest.join("\n") + "\n");
 fs.mkdirSync(path.join(OUT, "results"), { recursive: true });
 console.log(`bundle: ${OUT}\n${manifest.length} files; test Client ${version}; test key ${testKey.kid}`);
