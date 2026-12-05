@@ -259,9 +259,11 @@ data, then delete local data.
 
    When it says NOW: open the same address in Edge. Edge still allows the
    site from step 2, so the page connects by itself and "Uninstall VIRULE"
-   is at the bottom with no click. Do NOT click "Get VIRULE Dev Tools" now:
-   with only the Client installed, that button would install the Desktop
-   again. Click "Uninstall VIRULE", TICK "Delete local data" and click
+   is at the bottom with no click. With only the Client installed, the
+   button at the top right reads "Finish installing" (with an "Add a desktop
+   shortcut" box) or "Get VIRULE Dev Tools": do NOT click it, and leave the
+   box alone; either button would install the Desktop again. Click
+   "Uninstall VIRULE", TICK "Delete local data" and click
    Uninstall & Delete Data. If "Uninstall VIRULE" is not there: refresh the
    page once; if it is still not there, close Edge and open the address
    again; if it is still not there, close the runner window and send the

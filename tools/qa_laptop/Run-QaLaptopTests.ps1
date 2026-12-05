@@ -256,7 +256,7 @@ function Invoke-UninstallWatch([string]$name, [bool]$deleteData) {
         # Part 3 step 4: Edge allowed the site in step 2, so the page connects
         # by itself; with only the Client installed, Get VIRULE Dev Tools
         # would install the Desktop again.
-        Say "NOW, in Microsoft Edge: open $StagingSite . The page connects by itself and 'Uninstall VIRULE' is at the bottom. Do NOT click 'Get VIRULE Dev Tools'."
+        Say "NOW, in Microsoft Edge: open $StagingSite . The page connects by itself and 'Uninstall VIRULE' is at the bottom. Do NOT click 'Finish installing' or 'Get VIRULE Dev Tools' (either installs the Desktop again)."
         Say "Click 'Uninstall VIRULE'. In 'Uninstall VIRULE?' $choice."
         Say "If 'Uninstall VIRULE' is not there: refresh once; then close Edge and open the address again; if still not there, close this window and send the results."
     } else {
