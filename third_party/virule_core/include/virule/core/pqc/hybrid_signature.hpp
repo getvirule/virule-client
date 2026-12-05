@@ -25,7 +25,7 @@
 
 namespace virule::core::pqc {
 
-enum class Purpose { Embargo, Press, Qa, Eval, Manifest };
+enum class Purpose { Embargo, Press, Qa, Eval, Client, Manifest, License };
 
 inline const char* purpose_name(Purpose p) {
     switch (p) {
@@ -33,7 +33,9 @@ inline const char* purpose_name(Purpose p) {
         case Purpose::Press:    return "press";
         case Purpose::Qa:       return "qa";
         case Purpose::Eval:     return "eval";
+        case Purpose::Client:   return "client";
         case Purpose::Manifest: return "manifest";
+        case Purpose::License:  return "license";
     }
     return "";
 }
@@ -72,7 +74,7 @@ inline constexpr size_t kEd25519SigB64 = 86;
 inline constexpr size_t kMlDsa65SigB64 = 4412;
 inline constexpr size_t kMlDsa65PubB64 = 2603;
 
-// ^[sp]-(embargo|press|qa|eval|manifest)-[1-9][0-9]{0,3}$
+// ^[sp]-(embargo|press|qa|eval|client|manifest|license)-[1-9][0-9]{0,3}$
 inline bool is_kid(std::string_view k) {
     if (k.size() < 6 || k.size() > 20) return false;
     if ((k[0] != 's' && k[0] != 'p') || k[1] != '-') return false;
@@ -80,6 +82,7 @@ inline bool is_kid(std::string_view k) {
     if (dash <= 2 || dash + 1 >= k.size()) return false;
     const std::string_view purpose = k.substr(2, dash - 2);
     if (purpose != "embargo" && purpose != "press" && purpose != "qa" && purpose != "eval" &&
+        purpose != "client" && purpose != "license" &&
         purpose != "manifest") {
         return false;
     }

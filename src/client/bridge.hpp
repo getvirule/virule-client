@@ -55,10 +55,11 @@
 //   - Privileged operations carry their own authorization on top of the
 //     origin check: QA credential writes require a service-minted,
 //     expiring, single-use invitation token that the VIRULE service
-//     validates at redemption; uninstall requires a fresh signed
-//     authorization from the VIRULE service verified against the embedded
-//     public key. The bridge itself never trusts a bare localhost caller
-//     with a destructive action.
+//     validates at redemption; uninstall requires a fresh HYBRID signed
+//     authorization from the VIRULE service verified against this build's
+//     `client` hybrid key (client/uninstall_authorization.hpp, wired in as
+//     Callbacks::uninstall_authorized). The bridge itself never trusts a
+//     bare localhost caller with a destructive action.
 //
 // MESSAGES (text frames, JSON). An invite token is either the current
 // 32-character Base64URL mint or the legacy 64-lowercase-hex mint
@@ -76,7 +77,14 @@
 //                    {"type":"capability_enable","capability":"dev_tools"|"evaluator"}
 //                    {"type":"uninstall","nonce":"<32 hex>",
 //                     "timestamp":"<UTC>","signature":"<128 hex>",
+//                     "hybrid_signature":"vh1.<kid>.<ed25519>.<ml-dsa-65>",
 //                     "delete_data":true|false}
+//                                      (post-quantum spec section 9: ONLY
+//                                       hybrid_signature is verified; the legacy
+//                                       signature is for older Clients and is
+//                                       ignored here. The one page frame allowed
+//                                       past kMaxFrameBytes, up to
+//                                       kMaxUninstallFrameBytes.)
 //                    {"type":"surface_ack"}      (page: next view is rendered)
 //   local -> client  {"type":"qa_verify_url","token":"<invite token>"} (2nd instance)
 //                    {"type":"wake"}                              (2nd instance)
@@ -138,7 +146,10 @@
 //                       capabilities - the P1 status push, 2026-09-04.
 //                       Pages treat any status frame as the current truth;
 //                       polling remains the backstop. "capabilities" is the
-//                       client's protocol feature list; "enabled" is the
+//                       client's protocol feature list ("uninstall_h1": this
+//                       Client takes, and requires, the hybrid uninstall
+//                       authorization, so the page forwards hybrid_signature
+//                       only when it is listed); "enabled" is the
 //                       INSTALLED capability record, installed_capabilities.hpp.)
 //                    {"type":"accepted"}
 //                    {"type":"admin_install_started"} / {"type":"admin_opened"}
@@ -221,8 +232,17 @@ constexpr size_t kMaxFrameBytes = 4096;
 // instance, Setup): the evaluation relay (account_api) carries a purchase's
 // game profile one way and a developer's or evaluator's state the other,
 // which can exceed a page frame. A PAGE frame stays bounded by
-// kMaxFrameBytes in both directions.
+// kMaxFrameBytes in both directions, with ONE exception below.
 constexpr size_t kMaxLocalFrameBytes = 60000;
+// THE ONE LARGER PAGE FRAME (post-quantum spec section 9): a text frame of
+// type "uninstall" carries the hybrid authorization, whose `vh1.` token alone
+// is 4514 to 4517 characters (kid s-client-1 .. s-client-9999). The page's
+// frame (v1_mvp_site src/client/uninstallFrame.ts) is at most 4800 bytes;
+// this bound is the next KiB above it. The length arrives before the type,
+// so a page frame up to this bound is read, and any page frame over
+// kMaxFrameBytes that is not a text frame of type "uninstall" is then
+// dropped exactly as before (the connection closes).
+constexpr size_t kMaxUninstallFrameBytes = 5120;
 
 // Accepted browser origins live in the ONE environment seam
 // (shared/environment.hpp -> virule/core/launch_policy.hpp): this
@@ -281,6 +301,13 @@ struct Callbacks {
     // evidence_status JSON message (shared/evidence_queue.hpp status_json,
     // bounded inside kMaxFrameBytes); a read only, it never delivers.
     std::function<std::string(const std::string& assignment_id)> evidence_status_json;
+    // Verifies a page's uninstall authorization (nonce, timestamp and the
+    // hybrid signature; client/uninstall_authorization.hpp check, which
+    // also consumes the nonce). Kept out of this header so Setup, which
+    // compiles it, never links OpenSSL. UNSET = every page uninstall is
+    // refused (fail closed).
+    std::function<bool(const std::string& nonce, const std::string& timestamp,
+                       const std::string& hybrid_signature)> uninstall_authorized;
     // A verified uninstall authorization arrived from a page. The flag is
     // the page's explicit Delete local data choice; false (the default)
     // preserves every piece of user-owned VIRULE data.
@@ -387,9 +414,8 @@ struct PageConn {
 inline std::mutex g_pages_mutex;
 inline std::vector<PageConn*> g_pages;
 
-// Uninstall replay protection: nonces already accepted this run.
-inline std::mutex g_nonce_mutex;
-inline std::set<std::string> g_used_nonces;
+// (Uninstall replay protection, the nonces accepted this run, lives with the
+// authorization check: client/uninstall_authorization.hpp NonceLedger.)
 
 inline bool send_all(SOCKET s, const char* data, size_t n) {
     size_t sent = 0;
@@ -485,7 +511,7 @@ inline std::string build_status_message(const std::string& admin_json) {
         : (long long)((GetTickCount64() - qa_tick) / 1000ull);
     return std::string("{\"type\":\"status\",\"v\":1,\"version\":\"") +
         VIRULE_CLIENT_VERSION_STRING +
-        "\",\"capabilities\":[\"qa\",\"admin\",\"uninstall\"],\"pages\":" +
+        "\",\"capabilities\":[\"qa\",\"admin\",\"uninstall\",\"uninstall_h1\"],\"pages\":" +
         std::to_string(open_page_count()) +
         ",\"qa_last_s\":" + std::to_string(qa_last_s) +
         ",\"uninstalling\":" + (g_uninstalling.load() ? "true" : "false") +
@@ -618,31 +644,28 @@ inline bool origin_allowed(const std::string& origin) {
 }
 
 // The uninstall authorization: a fresh service-signed statement that a
-// VIRULE-owned page requested removal. Verifies the exact grammar
-//   virule-client-uninstall.v1|<32 hex nonce>|<canonical UTC timestamp>
-// against the embedded VIRULE public key, requires the timestamp within
-// 600 seconds of local UTC, and refuses a replayed nonce.
+// VIRULE-owned page requested removal, verified by the serving Client's
+// wired check (Callbacks::uninstall_authorized ->
+// client/uninstall_authorization.hpp: the HYBRID
+//   virule-client-uninstall.h1|<kid>|<32 hex nonce>|<canonical UTC timestamp>
+// under this build's `client` key, the timestamp within 600 seconds of local
+// UTC, a replayed nonce refused). Nothing wired = refused.
 inline bool uninstall_authorization_valid(const std::string& nonce,
                                           const std::string& timestamp,
-                                          const std::string& signature) {
-    namespace lp = virule::core::launch_policy;
-    if (nonce.size() != 32 ||
-        nonce.find_first_not_of("0123456789abcdef") != std::string::npos) {
-        return false;
-    }
-    if (!lp::is_signature_hex(signature)) return false;
-    std::int64_t ts = 0;
-    if (!lp::parse_canonical_utc_timestamp(timestamp, ts)) return false;
-    const std::int64_t now = static_cast<std::int64_t>(time(nullptr));
-    if (ts > now + 600 || ts < now - 600) return false;
-    const std::string message = "virule-client-uninstall.v1|" + nonce + "|" + timestamp;
-    if (!virule::core::embargo_signing::verify_virule_signature(message, signature)) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(g_nonce_mutex);
-    if (g_used_nonces.count(nonce)) return false;
-    g_used_nonces.insert(nonce);
-    return true;
+                                          const std::string& hybrid_signature) {
+    return g_callbacks.uninstall_authorized &&
+           g_callbacks.uninstall_authorized(nonce, timestamp, hybrid_signature);
+}
+
+// Whether a PAGE frame longer than kMaxFrameBytes (already bounded by
+// kMaxUninstallFrameBytes) may be handled: only a text frame whose type is
+// "uninstall", read with the same first-match scan the dispatcher below
+// uses, so such a frame can only ever reach the uninstall handler.
+inline bool oversized_page_frame_allowed(unsigned char opcode, const std::string& payload) {
+    if (opcode != 0x1) return false;
+    std::string type;
+    return vclient::json_scan::find_string_in(payload, 0, payload.size(), "type", type) &&
+           type == "uninstall";
 }
 
 inline void handle_client(SOCKET client) {
@@ -728,13 +751,17 @@ inline void handle_client(SOCKET client) {
         } else if (len == 127) {
             return; // absurd for this protocol
         }
-        // RFC: client frames are masked. Pages stay at the small bound.
-        if (!masked || len > (is_page ? kMaxFrameBytes : kMaxLocalFrameBytes)) return;
+        // RFC: client frames are masked. Pages stay at the small bound,
+        // except the uninstall frame (kMaxUninstallFrameBytes above).
+        if (!masked || len > (is_page ? kMaxUninstallFrameBytes : kMaxLocalFrameBytes)) return;
         unsigned char mask[4];
         if (!recv_exact(client, mask, 4)) return;
         std::string payload(len, '\0');
         if (len && !recv_exact(client, (unsigned char*)payload.data(), len)) return;
         for (size_t i = 0; i < len; ++i) payload[i] ^= (char)mask[i & 3];
+        if (is_page && len > kMaxFrameBytes && !oversized_page_frame_allowed(opcode, payload)) {
+            return; // every other page frame keeps the 4096-byte bound
+        }
 
         if (opcode == 0x8) { // close
             reply(0x8, "");
@@ -1011,11 +1038,13 @@ inline void handle_client(SOCKET client) {
                 if (!reply(0x1, "{\"type\":\"uninstall_started\"}")) return;
                 continue;
             }
-            std::string nonce, timestamp, signature;
+            // Only the hybrid signature is read; the legacy "signature" is
+            // for older Clients (a frame with only that is refused below).
+            std::string nonce, timestamp, hybrid_signature;
             (void)js::find_string_in(payload, 0, payload.size(), "nonce", nonce);
             (void)js::find_string_in(payload, 0, payload.size(), "timestamp", timestamp);
-            (void)js::find_string_in(payload, 0, payload.size(), "signature", signature);
-            if (uninstall_authorization_valid(nonce, timestamp, signature)) {
+            (void)js::find_string_in(payload, 0, payload.size(), "hybrid_signature", hybrid_signature);
+            if (uninstall_authorization_valid(nonce, timestamp, hybrid_signature)) {
                 // The explicit destructive option. Absent or false = the
                 // default uninstall, which PRESERVES user-owned local data.
                 const bool delete_data =

@@ -21,6 +21,11 @@
 // Any missing/unreadable/malformed/expired/forged license => locked (false).
 // Never throws out of IsSuperAdminUnlocked(); never prompts; no password.
 //
+// POST-QUANTUM: a HYBRID license (ML-DSA-65 + Ed25519, purpose `license`) is
+// a separate file beside this one, read by super_admin_license_h1.hpp with
+// the file grammar and entitlement rules below; this legacy form is
+// unchanged and keeps working.
+//
 // SECURITY: only the PUBLIC key is embedded here. The private key lives with
 // the generator tool and must never be referenced by, shipped with, or
 // committed to this application. Do not log the resolved license path.
@@ -854,23 +859,29 @@ inline bool parse_expires_utc(const std::string& s, std::time_t& out) {
 }
 
 // --------------------------- verification ----------------------------------
-inline bool evaluate_super_admin_unlock() {
-    // 1) Resolve the license path: env var first, else the Phase-1 fixed path.
+// The pieces are shared with the HYBRID license (super_admin_license_h1.hpp),
+// so both forms read the same file grammar and apply the SAME entitlement
+// rules; only the signature differs.
+
+// 1) The license path: env var first, else the Phase-1 fixed path.
+inline std::wstring resolve_license_path() {
     std::wstring path;
-    {
-        wchar_t* env = nullptr;
-        size_t env_len = 0;
-        if (_wdupenv_s(&env, &env_len, L"VIRULE_SUPERADMIN_LICENSE") == 0 && env) {
-            if (env[0] != L'\0') path = env;
-            std::free(env);
-        }
+    wchar_t* env = nullptr;
+    size_t env_len = 0;
+    if (_wdupenv_s(&env, &env_len, L"VIRULE_SUPERADMIN_LICENSE") == 0 && env) {
+        if (env[0] != L'\0') path = env;
+        std::free(env);
     }
     if (path.empty()) path = kFallbackLicensePath;
+    return path;
+}
 
-    // 2) Read the file (bounded; missing/unreadable/oversized => locked).
-    std::string text;
+// 2) Read a license file (bounded; missing/unreadable/oversized => false).
+//    A UTF-8 BOM is tolerated (hand-edited files).
+inline bool read_license_text(const std::filesystem::path& path, std::string& text) {
+    text.clear();
     {
-        std::ifstream f(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) return false;
         const std::streamoff sz = f.tellg();
         if (sz <= 0 || sz > 64 * 1024) return false;
@@ -878,15 +889,20 @@ inline bool evaluate_super_admin_unlock() {
         f.seekg(0);
         if (!f.read(text.data(), sz)) return false;
     }
-    // Tolerate a UTF-8 BOM (hand-edited files).
     if (text.size() >= 3 &&
         static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB &&
         static_cast<unsigned char>(text[2]) == 0xBF)
         text.erase(0, 3);
+    return true;
+}
 
-    // 3) Parse { "payload": {...}, "signature": "base64" }.
-    JsonValue doc;
+// 3) Parse { "payload": {...}, "signature": "<string>" }. `payload` and
+//    `signature` point into `doc`.
+inline bool parse_license_document(const std::string& text, JsonValue& doc, const JsonValue*& payload,
+                                   const JsonValue*& signature) {
+    payload = nullptr;
+    signature = nullptr;
     {
         size_t i = 0;
         if (!json_parse_value(text, i, doc, 0)) return false;
@@ -894,13 +910,55 @@ inline bool evaluate_super_admin_unlock() {
         if (i != text.size()) return false; // trailing garbage
     }
     if (doc.type != JsonValue::Type::Object) return false;
-    const JsonValue* payload = doc.find("payload");
-    const JsonValue* signature = doc.find("signature");
+    payload = doc.find("payload");
+    signature = doc.find("signature");
     if (!payload || payload->type != JsonValue::Type::Object) return false;
     if (!signature || signature->type != JsonValue::Type::String) return false;
+    return true;
+}
+
+// 5) Entitlement checks on a (signature-verified) payload, at `now`.
+inline bool payload_entitles(const JsonValue& payload, std::time_t now) {
+    const JsonValue* product = payload.find("product");
+    if (!product || product->type != JsonValue::Type::String || product->str != "VIRULE_ADMIN")
+        return false;
+    const JsonValue* entitlement = payload.find("entitlement");
+    if (!entitlement || entitlement->type != JsonValue::Type::String ||
+        entitlement->str != "SUPER_ADMIN")
+        return false;
+    const JsonValue* features = payload.find("features");
+    if (!features || features->type != JsonValue::Type::Array) return false;
+    {
+        bool has_super_admin = false;
+        for (const auto& f : features->items) {
+            if (f.type == JsonValue::Type::String && f.str == "SUPER_ADMIN") {
+                has_super_admin = true;
+                break;
+            }
+        }
+        if (!has_super_admin) return false;
+    }
+    // expires: null => perpetual; string => must parse as UTC and be in the future.
+    const JsonValue* expires = payload.find("expires");
+    if (expires && expires->type != JsonValue::Type::Null) {
+        if (expires->type != JsonValue::Type::String) return false;
+        std::time_t exp = 0;
+        if (!parse_expires_utc(expires->str, exp)) return false;
+        if (now >= exp) return false;
+    }
+    return true;
+}
+
+// The LEGACY (Ed25519) license TEXT under the raw 32-byte public key `pk`,
+// at `now`.
+inline bool evaluate_legacy_license_text(const std::string& text, std::time_t now, const unsigned char pk[32]) {
+    JsonValue doc;
+    const JsonValue* payload = nullptr;
+    const JsonValue* signature = nullptr;
+    if (!parse_license_document(text, doc, payload, signature)) return false;
 
     // 4) Re-canonicalize the payload exactly like the generator, decode the
-    //    signature, and verify Ed25519 against the embedded public key.
+    //    signature, and verify Ed25519 against the public key.
     std::string canon;
     json_canonical_serialize(*payload, canon);
 
@@ -914,48 +972,27 @@ inline bool evaluate_super_admin_unlock() {
         std::memcpy(sm.data() + 64, canon.data(), canon.size());
         std::vector<unsigned char> m(n);
         u64 mlen = 0;
-        if (crypto_sign_open(m.data(), &mlen, sm.data(), static_cast<u64>(n),
-                             license_public_key()) != 0)
+        if (crypto_sign_open(m.data(), &mlen, sm.data(), static_cast<u64>(n), pk) != 0)
             return false;
     }
 
     // 5) Entitlement checks on the (now signature-verified) payload.
-    const JsonValue* product = payload->find("product");
-    if (!product || product->type != JsonValue::Type::String || product->str != "VIRULE_ADMIN")
-        return false;
-    const JsonValue* entitlement = payload->find("entitlement");
-    if (!entitlement || entitlement->type != JsonValue::Type::String ||
-        entitlement->str != "SUPER_ADMIN")
-        return false;
-    const JsonValue* features = payload->find("features");
-    if (!features || features->type != JsonValue::Type::Array) return false;
-    {
-        bool has_super_admin = false;
-        for (const auto& f : features->items) {
-            if (f.type == JsonValue::Type::String && f.str == "SUPER_ADMIN") {
-                has_super_admin = true;
-                break;
-            }
-        }
-        if (!has_super_admin) return false;
-    }
-    // expires: null => perpetual; string => must parse as UTC and be in the future.
-    const JsonValue* expires = payload->find("expires");
-    if (expires && expires->type != JsonValue::Type::Null) {
-        if (expires->type != JsonValue::Type::String) return false;
-        std::time_t exp = 0;
-        if (!parse_expires_utc(expires->str, exp)) return false;
-        if (std::time(nullptr) >= exp) return false;
-    }
+    return payload_entitles(*payload, now);
+}
 
-    return true;
+inline bool evaluate_super_admin_unlock() {
+    std::string text;
+    if (!read_license_text(std::filesystem::path(resolve_license_path()), text)) return false;
+    return evaluate_legacy_license_text(text, std::time(nullptr), license_public_key());
 }
 
 } // namespace detail
 
 // True iff a valid super-admin license was found and verified. Evaluated once
 // per process (first call) and cached; never throws, never prompts, and never
-// logs the license path.
+// logs the license path. THE LEGACY FORM ONLY: VIRULE Desktop's executables
+// ask super_admin_license_h1.hpp IsSuperAdminUnlockedAnyForm(), which also
+// accepts the hybrid (post-quantum) license beside it.
 inline bool IsSuperAdminUnlocked() {
     static const bool unlocked = detail::evaluate_super_admin_unlock();
     return unlocked;

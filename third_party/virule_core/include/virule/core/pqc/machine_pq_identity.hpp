@@ -279,11 +279,35 @@ inline std::string read_file_text(const std::filesystem::path& p) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+// WHERE A SIDECAR LIVES AND WHICH LOCK GUARDS IT. Every sidecar follows the
+// rules at the top of this file. The Developer Machine sidecar (shared by the
+// Desktop and the Client) is dev_machine_sidecar(); the Super Admin device's
+// sidecar (virule/core/super_admin_device_pq.hpp) is another file under its
+// own lock and its own DPAPI entropy, handled by this same code.
+struct SidecarSpec {
+    std::filesystem::path file;  // the sidecar's full path
+    const wchar_t* mutex_name;   // the session-wide named mutex ensure() takes
+};
+
+// The Developer Machine sidecar's lock (THE CROSS-PROCESS LOCK, below).
+inline constexpr const wchar_t* kEnsureMutexName = L"Local\\VIRULE-dev-machine-pq";
+inline constexpr DWORD kEnsureLockWaitMs = 15000;
+
+inline SidecarSpec dev_machine_sidecar(const std::filesystem::path& security_dir) {
+    return SidecarSpec{ security_dir / kSidecarFileName, kEnsureMutexName };
+}
+
 // LOAD ONLY (the wrapper's entry point, and every caller's first step).
+// `entropy` is the DPAPI entropy the seed is protected with (for the
+// Developer Machine sidecar, the owning credential's install id).
+inline LoadResult load(const SidecarSpec& spec, const std::string& ed25519_public_hex,
+                       const std::string& entropy, Identity& out) {
+    return open_text(read_file_text(spec.file), ed25519_public_hex, entropy, windows_protector(), out);
+}
+
 inline LoadResult load(const std::filesystem::path& security_dir, const std::string& ed25519_public_hex,
                        const std::string& install_id, Identity& out) {
-    return open_text(read_file_text(security_dir / kSidecarFileName), ed25519_public_hex, install_id,
-                     windows_protector(), out);
+    return load(dev_machine_sidecar(security_dir), ed25519_public_hex, install_id, out);
 }
 
 // THE CROSS-PROCESS LOCK. VIRULE Desktop and the VIRULE Client (and two
@@ -297,14 +321,13 @@ inline LoadResult load(const std::filesystem::path& security_dir, const std::str
 // wait is bounded: a process that cannot get the lock in time CHANGES
 // NOTHING and reports what it read (an absent or unusable sidecar then fails
 // that one operation, retried later; a usable one never needs the lock).
-inline constexpr const wchar_t* kEnsureMutexName = L"Local\\VIRULE-dev-machine-pq";
-inline constexpr DWORD kEnsureLockWaitMs = 15000;
+// Each sidecar has its own lock (SidecarSpec::mutex_name).
 
 namespace detail {
 class SessionLock {
 public:
-    explicit SessionLock(DWORD timeout_ms) {
-        handle_ = CreateMutexW(nullptr, FALSE, kEnsureMutexName);
+    SessionLock(const wchar_t* name, DWORD timeout_ms) {
+        handle_ = CreateMutexW(nullptr, FALSE, name);
         if (!handle_) return;
         const DWORD w = WaitForSingleObject(handle_, timeout_ms);
         // WAIT_ABANDONED: a holder died mid-ensure; the lock is ours, and
@@ -328,22 +351,23 @@ private:
 
 // CREATE-IF-ABSENT (Desktop and Client only). Returns the identity that is
 // on disk afterwards, whoever wrote it. `why` names the outcome for the log.
-inline LoadResult ensure(const std::filesystem::path& security_dir, const std::string& ed25519_public_hex,
+// `install_id` is the DPAPI entropy (SidecarSpec's load()).
+inline LoadResult ensure(const SidecarSpec& spec, const std::string& ed25519_public_hex,
                          const std::string& install_id, Identity& out, std::string* why = nullptr) {
-    const std::filesystem::path path = security_dir / kSidecarFileName;
+    const std::filesystem::path& path = spec.file;
     // Fast path, no lock: a usable sidecar (or one DPAPI refuses, which is
     // never a reason to change anything) is answered as read.
-    LoadResult r = load(security_dir, ed25519_public_hex, install_id, out);
+    LoadResult r = load(spec, ed25519_public_hex, install_id, out);
     if (why) *why = load_result_name(r);
     if (r == LoadResult::Ok || r == LoadResult::UnprotectFailed) return r;
-    detail::SessionLock lock(kEnsureLockWaitMs);
+    detail::SessionLock lock(spec.mutex_name, kEnsureLockWaitMs);
     if (!lock.held()) {
         if (why) *why += "; lock unavailable, nothing changed";
         return r;
     }
     // THE JUDGEMENT, under the lock: what is on disk NOW decides (another
     // process may have created or repaired it since the read above).
-    r = load(security_dir, ed25519_public_hex, install_id, out);
+    r = load(spec, ed25519_public_hex, install_id, out);
     if (why) *why = load_result_name(r);
     if (r == LoadResult::Ok || r == LoadResult::UnprotectFailed) return r;
     if (r == LoadResult::Malformed || r == LoadResult::OtherKey || r == LoadResult::SeedMismatch) {
@@ -363,7 +387,7 @@ inline LoadResult ensure(const std::filesystem::path& security_dir, const std::s
         }
         if (!moved) {
             // Another process may have replaced it meanwhile: re-read once.
-            r = load(security_dir, ed25519_public_hex, install_id, out);
+            r = load(spec, ed25519_public_hex, install_id, out);
             if (why) *why = std::string("set-aside failed; reread ") + load_result_name(r);
             return r;
         }
@@ -375,7 +399,7 @@ inline LoadResult ensure(const std::filesystem::path& security_dir, const std::s
         return LoadResult::Absent;
     }
     std::error_code ec;
-    std::filesystem::create_directories(security_dir, ec);
+    std::filesystem::create_directories(path.parent_path(), ec);
     // Written whole to a private temporary file, then moved into place
     // WITHOUT replace: a crash never leaves a half-written sidecar, and the
     // loser of a race never overwrites the winner's key.
@@ -396,9 +420,15 @@ inline LoadResult ensure(const std::filesystem::path& security_dir, const std::s
         *why = "temporary file failed";
     }
     // Created or lost the race: what is on disk is the identity.
-    r = load(security_dir, ed25519_public_hex, install_id, out);
+    r = load(spec, ed25519_public_hex, install_id, out);
     if (why) *why += std::string("; now ") + load_result_name(r);
     return r;
+}
+
+// The Developer Machine sidecar (`security\dev_machine_pq.cred`).
+inline LoadResult ensure(const std::filesystem::path& security_dir, const std::string& ed25519_public_hex,
+                         const std::string& install_id, Identity& out, std::string* why = nullptr) {
+    return ensure(dev_machine_sidecar(security_dir), ed25519_public_hex, install_id, out, why);
 }
 
 } // namespace virule::core::pqc::machine

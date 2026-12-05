@@ -67,6 +67,7 @@
 #include "client/assignment_cleanup.hpp"
 #include "client/game_art.hpp"
 #include "client/uninstall_dialog.hpp"
+#include "client/uninstall_authorization.hpp"
 #include "shared/client_state.hpp"
 #include "shared/dev_seams.hpp"
 #include "shared/environment.hpp"
@@ -1258,6 +1259,18 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
         return vclient::evidence::status_json(
             vclient::evidence::ee::root_under(vclient::paths::virule_data_root()),
             assignment_id);
+    };
+    // A page's uninstall authorization: the hybrid `client` document only
+    // (post-quantum spec section 9); the refusal reason is logged, the page
+    // gets the bridge's ordinary error.
+    callbacks.uninstall_authorized = [](const std::string& nonce, const std::string& timestamp,
+                                        const std::string& hybrid_signature) {
+        const auto verdict = vclient::uninstall_authorization::check(nonce, timestamp, hybrid_signature);
+        if (verdict != vclient::uninstall_authorization::Verdict::Accepted) {
+            vclient::log::client(std::string("bridge: uninstall authorization refused (") +
+                                 vclient::uninstall_authorization::verdict_name(verdict) + ")");
+        }
+        return verdict == vclient::uninstall_authorization::Verdict::Accepted;
     };
     callbacks.on_uninstall = [](bool delete_data) {
         begin_uninstall_async(delete_data);

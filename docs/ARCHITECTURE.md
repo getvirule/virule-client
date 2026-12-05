@@ -227,13 +227,13 @@ in both components).
 
 | From | Message | Effect |
 |---|---|---|
-| page | `{"type":"status"}` | version, protocol feature list (`capabilities`), connected-page count, the Admin status block, and `enabled` `{"dev_tools":bool,"evaluator":bool}`, the installed capabilities (v0.9.9, see "Installed capabilities") |
+| page | `{"type":"status"}` | version, protocol feature list (`capabilities`: `qa`, `admin`, `uninstall`, and `uninstall_h1`, this Client requires the hybrid uninstall authorization, see "Uninstall" under trust), connected-page count, the Admin status block, and `enabled` `{"dev_tools":bool,"evaluator":bool}`, the installed capabilities (v0.9.9, see "Installed capabilities") |
 | page | `{"type":"qa_accept","token":"<invite token>"}` | asynchronous QA redemption (below) |
 | page/local | `{"type":"admin_install","shortcut":true\|false,"capability":"dev_tools"\|"evaluator"}` | the verified staged Admin install/update (below). From a PAGE the entry point's `capability` (absent or unrecognized = `dev_tools`) is RECORDED as the request is accepted, before the pipeline runs (v0.9.9). A LOCAL sender is the Admin's own Settings Update through its host: shortcut always false, and it records no capability |
 | page/local | `{"type":"capability_enable","capability":"dev_tools"\|"evaluator"}` | adds one installed capability to an existing installation, never removing another and never reinstalling (v0.9.9); answers `{"type":"capability_enabled","capability","enabled":{"dev_tools","evaluator"}}`, an unknown or missing capability answers `error`; refused while uninstalling and during the self-update drain; a change pushes `status` to pages at once |
 | page | `{"type":"admin_open"}` | launch the managed Admin installation, and nothing else |
 | page | `{"type":"surface_ack"}` | the page states its next feedback view is rendered and active (the Setup takeover's browser acknowledgement) |
-| page | `{"type":"uninstall","nonce","timestamp","signature","delete_data"}` | VIRULE uninstall after verification; `delete_data` (default false) is the explicit destructive option |
+| page | `{"type":"uninstall","nonce","timestamp","signature","hybrid_signature","delete_data"}` | VIRULE uninstall after verification of `hybrid_signature` ONLY (the legacy `signature` is for older Clients and is ignored; a frame without the hybrid field answers `error`); `delete_data` (default false) is the explicit destructive option. The one page frame allowed over 4 KB, up to 5120 bytes |
 | local | `{"type":"qa_verify_url","token"}` | a second instance forwarding a `virule://` launch |
 | local | `{"type":"wake"}` / `{"type":"shutdown"}` | keep-alive no-op / clean exit (Setup replacing the exe; since 0.9.12 an event wakes the serve loop so draining starts at once, not at its next 1 s poll, narrowing the race with Setup's fixed 2 s wait before it replaces the exe) |
 | local | `{"type":"admin_update_check"}` | answers `admin_update_status` (installed/approved versions + `update`); refreshes the cached manifest check when stale; a caller declaring `{"context":"launch"}` gets the launch-retry hold semantics below. `update` is THE ONE DESKTOP UPDATE RULE (`client/admin_version.hpp` `update_wanted`, 0.9.32): a genuine SemVer upgrade, or the installed version is EXACTLY one the manifest's `withdrawn` list names (an operator rollback, below) |
@@ -280,7 +280,10 @@ The status answer carries `"uninstalling":bool` and the `"admin"` block
 managed installation only (below); a development tree is never reported,
 and an EMPTY version with installed:true means genuinely unknown (never
 to be rendered as a currency claim).
-Everything else answers `{"type":"error"}`. Frames over 4 KB, unmasked
+Everything else answers `{"type":"error"}`. Page frames over 4 KB (except
+a text `uninstall` frame up to 5120 bytes, `kMaxUninstallFrameBytes`; the
+length arrives before the type, so such a frame is read and then dropped
+unless its type is `uninstall`), local frames over 60000 bytes, unmasked
 client frames, and malformed handshakes drop the connection.
 
 `status` carries `"pages"`, the number of connected virule.app PAGES.
@@ -301,10 +304,22 @@ Local control connections are never counted.
   action; query-string data is never trusted.
 - **Uninstall** requires a fresh signed authorization from the VIRULE
   service (`POST virule.app/client/uninstall-auth` fetched same-origin by
-  the page): message `virule-client-uninstall.v1|<nonce>|<timestamp>`,
-  verified against the same embedded public key, timestamp within 600 s,
-  nonce single-use per process lifetime. Reaching localhost is never by
-  itself authority to remove software.
+  the page), HYBRID since the post-quantum migration (VIRULE
+  `docs/specs/post-quantum-cryptography.md` section 9): message
+  `virule-client-uninstall.h1|<kid>|<nonce>|<timestamp>`, the `vh1.` token
+  in `hybrid_signature`, verified under this build's `client` hybrid key
+  (ML-DSA-65 and Ed25519, both required; `client/uninstall_authorization.hpp`),
+  timestamp within 600 s, nonce single-use per process lifetime. The
+  service still answers, and the page still forwards, the legacy Ed25519
+  `signature` over `virule-client-uninstall.v1|<nonce>|<timestamp>` for
+  OLDER Clients; this Client never consults it, so a legacy-only frame
+  answers `error`. The status `capabilities` list carries `uninstall_h1`,
+  and the page sends the hybrid field only to a Client that lists it (an
+  older Client drops any page frame over 4 KB). The check lives outside
+  `bridge.hpp` (which Setup also compiles, without OpenSSL) and is wired in
+  as `Callbacks::uninstall_authorized`; unwired, every page uninstall is
+  refused. Reaching localhost is never by itself authority to remove
+  software. Tests: `tests\bridge_uninstall\run_tests.bat`.
 - Only PUBLIC verification material is embedded. No server private key
   exists outside the Worker.
 
@@ -569,9 +584,7 @@ Units: `tests\transfers`, `tests\usage`, `tests\evidence` and
 `tests\launcher` build the helpers over the transport against loopback
 services.
 
-WHAT STAYS CLASSICAL HERE (spec section 9): the Client uninstall
-authorization (`virule-client-uninstall.v1`; a hybrid form needs a site and a
-bridge frame-cap change; deferred), the usage check-in (`virule-checkin.v1`),
+WHAT STAYS CLASSICAL HERE (spec section 9): the usage check-in (`virule-checkin.v1`),
 the runtime report, the machine proofs of the evaluation routes
 (`x-virule-machine-*`) and the developer machine bind, the account QA link,
 Authenticode, and the permanent signed Setups (never rebuilt or re-cut).
@@ -620,7 +633,12 @@ DPAPI and its failure rules, the hybrid proof and the rollover verified with
 OpenSSL, the ML-DSA DPoP device key and proof verified with OpenSSL, the
 EdDSA proof unchanged), `eval_hybrid` (the hybrid chain beside the unchanged
 legacy one, and its one-day back-off), `developer_custody` (the hybrid
-custody). The manifest-serving harnesses in `tools\` (`rollback_pullback_test`,
+custody), `bridge_uninstall` (the hybrid uninstall authorization accepted
+once, legacy-only, tampered, mixed, wrong-purpose, unknown-kid, stale and
+replayed refused; the real bridge handler on an EPHEMERAL loopback port: the
+4096-byte page bound kept for every frame but a text `uninstall` frame up to
+5120 bytes, the `uninstall_h1` capability; production and staging builds).
+The manifest-serving harnesses in `tools\` (`rollback_pullback_test`,
 `client_requirement_test`, `p2_recovery_test`, `self_update_test`,
 `residency_test`) run the PQC test flavor by default; each takes over the
 machine's installed Client (it asks it to leave port 47612 and starts it
@@ -1075,9 +1093,11 @@ C++ component where either environment is named:
 | `kRequireAuthenticode` | `true` | `false` |
 | `kViruleEmbargoPublicKeyHex` | the production key | a SEPARATE staging key |
 
-Staging has its OWN embargo keypair, so the staging Worker's
+Staging has its OWN embargo keypair, so the staging Worker's legacy
 `uninstall-auth` and QA credential signatures verify in staging and
-nowhere else.
+nowhere else; likewise each build carries only its own environment's
+hybrid key table (`s-*` or `p-*`), so the hybrid uninstall authorization
+(`s-client-1` / `p-client-1`) verifies only in its own environment.
 
 `src/shared/environment.hpp` is a VIEW over that seam, not a second source
 of truth: it re-exports those constants under the names the client's call
