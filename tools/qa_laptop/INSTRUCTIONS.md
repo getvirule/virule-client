@@ -12,6 +12,12 @@ When you are done, send back the results folders named at the end of each
 part (zip them). Nothing in them is secret: machine PUBLIC keys, ids, log
 lines and pass/fail counts.
 
+Versions on staging these steps expect: VIRULE Client 0.9.37 and VIRULE
+Desktop alpha.94 (or newer), the staging service and website as of
+2026-12-04. Parts 1 and 3 install whatever staging currently publishes.
+Part 3 needs Client 0.9.37 or newer, the first Client with the new
+uninstall authorization; its checks say so if an older one is installed.
+
 ## 0. Once: prepare the laptop (your own Windows user)
 
 1. Install Node.js (the current LTS, version 24 or newer). Open Windows
@@ -224,6 +230,88 @@ data, then delete local data.
    Uninstall & Delete Data.
 5. Send back: every folder under `qa-laptop\results\` whose name starts with
    `<laptop name>-VIRULEQA-` (parts 1 and 3; zip them together).
+
+## Part 4 (OPTIONAL): Super Admin on your own staging user
+
+None of part 4 is required for anything to keep working. Your existing
+Super Admin license and your registered Dashboard device keep working
+exactly as before; the steps below only add the new (post-quantum) forms
+beside them. Skip part 4 if you do not use Super Admin on staging.
+
+Part 4 runs in YOUR OWN Windows user on the QA laptop (where your staging
+VIRULE Desktop and Super Admin are), with that Desktop at alpha.94 or
+newer. Steps b and c also need the development laptop, because only it
+holds the staging Cloudflare credential (step b) and the license signing
+key (step c, custody). Nothing secret travels from the development laptop
+except the license file of step c.
+
+### a. With no change: the Dashboard still signs in
+
+1. Sign every test user out, then sign in as yourself.
+2. Open the VIRULE Desktop and its Dashboard. It must open and show its
+   data, signed in with your existing license and device, as before.
+
+### b. Optional: register this device's new key
+
+1. On the QA laptop, as yourself: open the Dashboard once with the Desktop
+   (alpha.94 or newer; that creates the device's new ML-DSA key beside
+   its existing one), then close the Desktop.
+2. In PowerShell, from `C:\Users\Public\Documents\VIRULE-QA\qa-laptop`:
+
+       powershell -ExecutionPolicy Bypass -File .\Run-QaLaptopTests.ps1 -Test superadmin_export
+
+   It copies ONLY the public values of this user's staging Dashboard device
+   (from `%LOCALAPPDATA%\VIRULE\security\super_admin_device.staging.cred`
+   and `super_admin_device.staging.pq.cred`) into a `superadmin-device-public`
+   folder under `qa-laptop\results\`, and prints the device key. It changes
+   nothing.
+3. Copy that `superadmin-device-public` folder to the development laptop
+   (any folder, for example `C:\Temp\superadmin-device-public`).
+4. On the development laptop, in PowerShell:
+
+       cd D:\Dropbox\Dropbox\development\VIRULE
+       node v2_mvp\helpers\superadmin_device_register.mjs --env staging --label "QA laptop" --security-dir C:\Temp\superadmin-device-public
+
+   It prints the device key, the new key's fingerprint and three commands.
+   Then, from `D:\Dropbox\Dropbox\development\VIRULE_BACKEND`, with the
+   staging Cloudflare credential, run ONE of the first two commands it
+   printed: "a registered v1 device" if this laptop's Dashboard was already
+   registered (the usual case), "a new device" otherwise. Then run its
+   check command: `mldsa65_key_chars` must be 2603.
+5. Back on the QA laptop: open the Dashboard again. It must sign in.
+   From now on this device can sign in ONLY with the new proof (the service
+   refuses the old one for a device registered with the new key), so a
+   Dashboard that signs in is using the new proof. No log line on the
+   laptop names the proof; to see it on our side, run the check command of
+   step 4 again: `last_session_utc` shows the time of this sign-in.
+   (A Dashboard already open before step 4 keeps working for up to 15
+   minutes on its old session; the new proof applies from its next
+   sign-in. An older Desktop on this device is refused from step 4 on.)
+
+### c. Optional: a new-form license beside the existing one
+
+1. On the development laptop (the signing key never leaves it):
+
+       cd D:\Dropbox\Dropbox\development\VIRULE
+       node v2_mvp\helpers\superadmin_license_sign.mjs check-key --env staging
+       node v2_mvp\helpers\superadmin_license_sign.mjs sign --env staging --expires never --out C:\Temp\superadmin.staging.h1.lic
+       node v2_mvp\helpers\superadmin_license_sign.mjs verify --env staging --in C:\Temp\superadmin.staging.h1.lic
+
+   (or `--expires <YYYY-MM-DD>` for a dated license).
+2. Carry `superadmin.staging.h1.lic` to the QA laptop privately (a USB
+   stick or your own storage, not email): like your existing license, it
+   turns on Super Admin wherever it is placed.
+3. On the QA laptop, put it BESIDE your existing license, which stays: in
+   the folder of the file that the environment variable
+   `VIRULE_SUPERADMIN_LICENSE` names (or, when that variable is not set,
+   `D:\Dropbox\Dropbox\development\VIRULE_SECURITY\tools\license\`), with
+   the existing file's name and `.staging.h1.lic` in place of `.lic` (for
+   `superadmin.lic`: `superadmin.staging.h1.lic`).
+4. Start the Desktop: Super Admin must be there as before (it unlocks with
+   either license). Optional check that the new license alone unlocks it:
+   close the Desktop, rename the existing license by adding `.off` to its
+   name, start the Desktop (Super Admin must still be there), close it, and
+   rename the existing license back.
 
 ## If something goes wrong
 

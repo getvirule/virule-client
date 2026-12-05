@@ -10,8 +10,8 @@ folder, in Windows PowerShell:
   powershell -ExecutionPolicy Bypass -File .\Run-QaLaptopTests.ps1 -Test install_staging -IAmTheQaTestUser
   powershell -ExecutionPolicy Bypass -File .\Run-QaLaptopTests.ps1 -Test client_repair -IAmTheQaTestUser
 
-Every test except `check` runs ONLY as the Windows user VIRULEQA (and needs
--IAmTheQaTestUser as well).
+Every test except `check` and `superadmin_export` runs ONLY as the Windows
+user VIRULEQA (and needs -IAmTheQaTestUser as well).
 
 Tests:
   check              prerequisites only; changes nothing
@@ -26,6 +26,9 @@ Tests:
   uninstall_keep     part 3: watches the website's Uninstall VIRULE (keep data)
   reinstall_client   part 3: the staging Setup installs the LIVE Client again
   uninstall_delete   part 3: watches the website's Uninstall VIRULE (delete data)
+  superadmin_export  part 4 (optional, YOUR OWN user): copies ONLY the public
+                     values of this user's staging Super Admin device key and
+                     its ML-DSA-65 key; read-only, changes nothing
 
 The three "shared" harnesses use per-session Windows objects and this user's
 HKCU, so they run ONLY where this Windows user has no VIRULE installed and
@@ -36,7 +39,7 @@ zip that folder and send it back.
 #>
 param(
     [ValidateSet('check', 'residency', 'client_requirement', 'self_update_f', 'shared', 'install_staging', 'client_repair', 'all',
-        'uninstall_keep', 'reinstall_client', 'uninstall_delete')]
+        'uninstall_keep', 'reinstall_client', 'uninstall_delete', 'superadmin_export')]
     [string]$Test = 'check',
     [switch]$IAmTheQaTestUser,
     [switch]$SelfTestRegistry
@@ -344,6 +347,37 @@ if ($Test -eq 'check') {
     Publish-Results
     exit $(if ($problems.Count) { 1 } else { 0 })
 }
+# ---- part 4 (optional): the PUBLIC values of this user's staging Super Admin
+# device, for superadmin_device_register.mjs on the development laptop. It
+# writes copies holding only the public fields (never a protected blob), so
+# the files can travel; it reads nothing else and changes nothing.
+if ($Test -eq 'superadmin_export') {
+    $sec = Join-Path $env:LOCALAPPDATA 'VIRULE\security'
+    $cred = Join-Path $sec 'super_admin_device.staging.cred'
+    $side = Join-Path $sec 'super_admin_device.staging.pq.cred'
+    $outDir = Join-Path $Results 'superadmin-device-public'
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    if (-not (Test-Path -LiteralPath $cred) -or -not (Test-Path -LiteralPath $side)) {
+        Say "REFUSED: no staging Super Admin device here ($cred and its .pq.cred). Open the Dashboard once with the staging VIRULE Desktop (alpha.94 or newer), close it, then run this again."
+        Publish-Results; exit 1
+    }
+    $c = Get-Content -Raw -LiteralPath $cred | ConvertFrom-Json
+    $p = Get-Content -Raw -LiteralPath $side | ConvertFrom-Json
+    if ($c.version -ne 1 -or $c.public_key -notmatch '^[0-9a-f]{64}$' -or $p.version -ne 1 -or $p.ed25519_public_key -ne $c.public_key -or -not $p.mldsa65_public_key) {
+        Say 'REFUSED: the device credential and its ML-DSA-65 sidecar do not belong together. Open the Dashboard once more (the Desktop replaces the sidecar), close it, then run this again.'
+        Publish-Results; exit 1
+    }
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText((Join-Path $outDir 'super_admin_device.staging.cred'), (@{ version = 1; public_key = $c.public_key } | ConvertTo-Json -Compress), $utf8)
+    [IO.File]::WriteAllText((Join-Path $outDir 'super_admin_device.staging.pq.cred'),
+        ([ordered]@{ version = 1; ed25519_public_key = $p.ed25519_public_key; mldsa65_public_key = $p.mldsa65_public_key } | ConvertTo-Json -Compress), $utf8)
+    Say "device key (Ed25519): $($c.public_key)"
+    Say "exported the PUBLIC values only to: $Final\superadmin-device-public"
+    Say 'Copy that folder to the development laptop (INSTRUCTIONS.md, part 4 b).'
+    Publish-Results
+    exit 0
+}
+
 if ($env:USERNAME -ne $QaUser) {
     Say "REFUSED: -Test $Test runs only as the Windows user $QaUser (this is $env:USERNAME). Nothing was changed."
     Publish-Results; exit 1
