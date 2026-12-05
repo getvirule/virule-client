@@ -202,10 +202,44 @@ try {
   check("no relationship was created by the refused commands", (await relationship(org, tester)) === null);
 
   console.log("3. developer-invite: the pre-PQC legacy invite");
-  fs.writeFileSync(path.join(dev.security, "qa_rollover-issuer-test.json"), JSON.stringify({ public_key: dev.pubHex, outcome: "enrolled" }));
+  // The Desktop's issuer record, byte for byte its writer's shape
+  // (v2_mvp qa_access_service.hpp record_rollover), and the Client's tester
+  // record (shared/qa_hybrid.hpp): the status flags require THIS key, THAT
+  // role and outcome "enrolled"; a 409 record is not an enrollment.
+  const issuerFile = path.join(dev.security, "qa_rollover-issuer-virule-api-staging.heath-michaels9441.workers.dev.json");
+  const issuerRecord = (outcome, extra = {}) => fs.writeFileSync(issuerFile,
+    `{"role":"issuer","public_key":"${extra.key || dev.pubHex}","mldsa_fpr":"${"c".repeat(64)}","outcome":"${outcome}"}`);
+  const statusOf = async (m) => { const x = await seed(["status"], m); return x.code === 0 ? JSON.parse(x.out) : {}; };
+  issuerRecord("enrolled");
+  let st0 = await statusOf(dev);
+  check("status: an issuer record for this key with outcome enrolled reads issuer_rollover_enrolled true",
+    st0.issuer_rollover_enrolled === true && st0.issuer_rollover_outcome === "enrolled", st0.issuer_rollover_outcome);
   r = await seed(["developer-invite", `--org=${org}`, `--tester=${tester}`], dev);
   check("refused while this computer's record shows the key already enrolled as issuer (ORDER)", r.code === 2 && /ALREADY/.test(r.out), r.out);
-  fs.rmSync(path.join(dev.security, "qa_rollover-issuer-test.json"));
+  issuerRecord("different_key_enrolled");
+  st0 = await statusOf(dev);
+  check("status: the Desktop's 409 record (different_key_enrolled) is NOT an enrollment",
+    st0.issuer_rollover_enrolled === false && st0.issuer_rollover_outcome === "different_key_enrolled", st0.issuer_rollover_outcome);
+  r = await seed(["developer-invite", `--org=${org}`, `--tester=${tester}`], dev);
+  check("...but the seed is still refused (that key will never convert a relationship made now)", r.code === 2 && /ALREADY/.test(r.out), r.out);
+  issuerRecord("enrolled", { key: "d".repeat(64) });
+  st0 = await statusOf(dev);
+  check("status: an issuer record for ANOTHER key is not this key's enrollment", st0.issuer_rollover_enrolled === false && st0.issuer_rollover_outcome === "none");
+  fs.writeFileSync(issuerFile, `{"public_key":"${dev.pubHex}","mldsa_fpr":"${"c".repeat(64)}","outcome":"enrolled"}`);
+  st0 = await statusOf(dev);
+  check("status: a record without the issuer role is not read", st0.issuer_rollover_enrolled === false);
+  fs.rmSync(issuerFile);
+  const testerDir = path.join(tst.data, "client");
+  fs.mkdirSync(testerDir, { recursive: true });
+  const testerRecord = (outcome) => fs.writeFileSync(path.join(testerDir, "qa_rollover.staging.json"),
+    `{"version":1,"role":"tester","ed25519":"${tst.pubHex}","mldsa_fpr":"${"e".repeat(64)}","outcome":"${outcome}","failures":0,"next_attempt":0}`);
+  testerRecord("enrolled");
+  st0 = await statusOf(tst);
+  check("status: the Client's tester record with outcome enrolled reads tester_rollover_enrolled true", st0.tester_rollover_enrolled === true, st0.tester_rollover_outcome);
+  testerRecord("different_key");
+  st0 = await statusOf(tst);
+  check("status: the Client's different_key record is NOT an enrollment", st0.tester_rollover_enrolled === false && st0.tester_rollover_outcome === "different_key", st0.tester_rollover_outcome);
+  fs.rmSync(path.join(testerDir, "qa_rollover.staging.json"));
   r = await seed(["developer-invite", `--org=${org}`, `--tester=${tester}`, "--organization-name=QA Seed Org", "--game-name=QA Seed Game"], dev);
   check("developer-invite succeeds", r.code === 0, r.out);
   let rel = await relationship(org, tester);

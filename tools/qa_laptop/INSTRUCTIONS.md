@@ -185,8 +185,18 @@ fresh), wait one minute, run `.\qa-seed.cmd status` (it must show a new
    starts. Wait one minute.
 2. Run `.\qa-seed.cmd status`: `tester_rollover_enrolled` must be `true` and
    `qa_tester_h1_cred` must list the relationship (with an `fpr`).
+   If either is not so yet, go on with step 3 anyway: launching the QA game
+   makes the game ask the VIRULE Client to convert right then (on its own
+   the Client tries only when it starts and then every six hours).
 3. Launch the QA build's game from `C:\Users\Public\Documents\VIRULE-QA-BUILD`.
-   The QA panel must appear. Close the game.
+   The QA panel must appear (the first launch may wait a few seconds for the
+   Client). Close the game.
+   If step 2 was not `true`: run `.\qa-seed.cmd status` again now. If it is
+   `true` now but the panel did not appear, launch the game once more (it
+   reads the new credential at launch). If it is still not `true`: sign out,
+   sign back in as `VIRULEQA-Tester` (that starts the Client fresh), wait
+   one minute, run `status` and launch the game once more. If it is still
+   not `true`, stop here and go to step 4.
 4. Run:
 
        .\qa-seed.cmd collect --role tester
@@ -211,12 +221,33 @@ data, then delete local data.
 
        powershell -ExecutionPolicy Bypass -File .\Run-QaLaptopTests.ps1 -Test uninstall_keep -IAmTheQaTestUser
 
-   When it says NOW: open Microsoft Edge at
-   `https://virule-api-staging.heath-michaels9441.workers.dev/`. If the
-   browser asks whether the site may connect to apps on this device, allow
-   it. At the bottom of the page click Uninstall VIRULE. In "Uninstall
-   VIRULE?" leave "Delete local data" UNTICKED and click Uninstall. The
-   runner waits, watches the uninstall and checks the result.
+   When it says NOW, in Microsoft Edge (this is the first time this Windows
+   user's Edge meets the site, so it must be allowed once):
+   1. Open `https://virule-api-staging.heath-michaels9441.workers.dev/`.
+      The button at the top right reads "Get VIRULE Dev Tools" and there
+      is no "Uninstall VIRULE" at the bottom yet: the website reaches the
+      VIRULE on this PC only after Edge allows it, and only a click on the
+      page can make Edge ask.
+   2. Click "Get VIRULE Dev Tools". The page says "Your browser will ask
+      you for permission." and Edge asks whether the site may access other
+      apps and services on this device: click Allow.
+   3. What follows is what that button does on a PC where VIRULE is already
+      installed: the page connects, the VIRULE Client records Dev Tools for
+      this installation, and the VIRULE Desktop opens. That is expected and
+      harmless here: those records live in VIRULE's client folder, which
+      this very uninstall removes, and `VIRULEQA` is never signed in to an
+      account, so nothing reaches any account. If the Desktop opened, CLOSE
+      its window.
+   4. At the bottom of the page click "Uninstall VIRULE". In
+      "Uninstall VIRULE?" leave "Delete local data" UNTICKED and click
+      Uninstall.
+   The runner watches the uninstall and checks the result.
+   If Edge asks nothing and the page says "Your browser is blocking access
+   to VIRULE.", Edge blocked this site earlier for this user: close the
+   runner window and send the results. If "Uninstall VIRULE" does not
+   appear within a minute after Allow, refresh the page once (the
+   permission is kept); if it still does not appear, close the runner window
+   and send the results.
 3. Install the Client again (the staging Setup window appears; let it
    finish):
 
@@ -226,8 +257,15 @@ data, then delete local data.
 
        powershell -ExecutionPolicy Bypass -File .\Run-QaLaptopTests.ps1 -Test uninstall_delete -IAmTheQaTestUser
 
-   As in step 2, but TICK "Delete local data" and click
-   Uninstall & Delete Data.
+   When it says NOW: open the same address in Edge. Edge still allows the
+   site from step 2, so the page connects by itself and "Uninstall VIRULE"
+   is at the bottom with no click. Do NOT click "Get VIRULE Dev Tools" now:
+   with only the Client installed, that button would install the Desktop
+   again. Click "Uninstall VIRULE", TICK "Delete local data" and click
+   Uninstall & Delete Data. If "Uninstall VIRULE" is not there: refresh the
+   page once; if it is still not there, close Edge and open the address
+   again; if it is still not there, close the runner window and send the
+   results.
 5. Send back: every folder under `qa-laptop\results\` whose name starts with
    `<laptop name>-VIRULEQA-` (parts 1 and 3; zip them together).
 
@@ -250,6 +288,8 @@ except the license file of step c.
 1. Sign every test user out, then sign in as yourself.
 2. Open the VIRULE Desktop and its Dashboard. It must open and show its
    data, signed in with your existing license and device, as before.
+   SEND BACK (a.2): "a.2: signed in" or "a.2: not signed in", the time (to the
+   minute) and, if not, exactly what the Dashboard showed.
 
 ### b. Optional: register this device's new key
 
@@ -278,6 +318,9 @@ except the license file of step c.
    printed: "a registered v1 device" if this laptop's Dashboard was already
    registered (the usual case), "a new device" otherwise. Then run its
    check command: `mldsa65_key_chars` must be 2603.
+   SEND BACK (b.4): which of the two commands you ran, and the one row the
+   check command printed (device_key, label, created_utc, revoked_utc,
+   last_session_utc, mldsa65_key_chars: public values only).
 5. Back on the QA laptop: open the Dashboard again. It must sign in.
    From now on this device can sign in ONLY with the new proof (the service
    refuses the old one for a device registered with the new key), so a
@@ -287,6 +330,10 @@ except the license file of step c.
    (A Dashboard already open before step 4 keeps working for up to 15
    minutes on its old session; the new proof applies from its next
    sign-in. An older Desktop on this device is refused from step 4 on.)
+   SEND BACK (b.5): "b.5: signed in" or "b.5: not signed in", the time (to
+   the minute) you opened the Dashboard, what it showed if it did not sign
+   in, and the check command's row run again after it (its
+   `last_session_utc` must be at or after that time).
 
 ### c. Optional: a new-form license beside the existing one
 
@@ -312,6 +359,9 @@ except the license file of step c.
    close the Desktop, rename the existing license by adding `.off` to its
    name, start the Desktop (Super Admin must still be there), close it, and
    rename the existing license back.
+   SEND BACK (c.4): whether Super Admin was there with both licenses, and,
+   if you did the optional check, whether it was there with the new license
+   alone (and that the existing license is back under its own name).
 
 ## If something goes wrong
 

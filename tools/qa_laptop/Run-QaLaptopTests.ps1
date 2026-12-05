@@ -252,8 +252,22 @@ function Invoke-UninstallWatch([string]$name, [bool]$deleteData) {
     $cpos = 0; if (Test-Path $clientLog) { $cpos = (Get-Item $clientLog).Length }
     $tpos = 0; if (Test-Path $tempLog) { $tpos = (Get-Item $tempLog).Length }
     $choice = if ($deleteData) { "TICK 'Delete local data', then click 'Uninstall & Delete Data'" } else { "leave 'Delete local data' UNTICKED, then click 'Uninstall'" }
-    Say "NOW, in Microsoft Edge: open $StagingSite . If the browser asks whether the site may connect to apps on this device, allow it."
-    Say "At the bottom of the page click 'Uninstall VIRULE'. In 'Uninstall VIRULE?' $choice."
+    if ($deleteData) {
+        # Part 3 step 4: Edge allowed the site in step 2, so the page connects
+        # by itself; with only the Client installed, Get VIRULE Dev Tools
+        # would install the Desktop again.
+        Say "NOW, in Microsoft Edge: open $StagingSite . The page connects by itself and 'Uninstall VIRULE' is at the bottom. Do NOT click 'Get VIRULE Dev Tools'."
+        Say "Click 'Uninstall VIRULE'. In 'Uninstall VIRULE?' $choice."
+        Say "If 'Uninstall VIRULE' is not there: refresh once; then close Edge and open the address again; if still not there, close this window and send the results."
+    } else {
+        # Part 3 step 2: this user's Edge has never been asked, and the page
+        # opens its connection only once Edge allows it (site-passive-detection.md);
+        # its one in-page ask is Get VIRULE Dev Tools, which on this PC records
+        # Dev Tools in the client folder (this uninstall removes it) and opens the Desktop.
+        Say "NOW, in Microsoft Edge: open $StagingSite . Click 'Get VIRULE Dev Tools' (top right). Edge asks whether the site may access other apps and services on this device: click Allow."
+        Say "The page connects; if the VIRULE Desktop opens, CLOSE its window. Then at the bottom of the page click 'Uninstall VIRULE'. In 'Uninstall VIRULE?' $choice."
+        Say "If the page says 'Your browser is blocking access to VIRULE.' or 'Uninstall VIRULE' does not appear within a minute after a refresh, close this window and send the results."
+    }
     Say 'Waiting up to 20 minutes for the uninstall to finish (do not close this window)...'
     $clientLines = New-Object System.Collections.Generic.List[string]
     $helperText = ''

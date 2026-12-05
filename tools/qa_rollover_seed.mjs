@@ -310,16 +310,36 @@ function requireDesktopClosed(s) {
   if (running.length) throw new Refusal("VIRULE Desktop is running as this user: close it first (it must not start before the seed)");
 }
 function recordNames(dir, re) { try { return fs.readdirSync(dir).filter((n) => re.test(n)); } catch { return []; } }
-function issuerEnrolledHere(s, publicKey) {
-  return recordNames(s.security, /^qa_rollover-issuer-.*\.json$/).some((n) => fs.readFileSync(path.join(s.security, n), "utf8").includes(publicKey));
+// THIS COMPUTER'S OWN ROLLOVER RECORDS, read field by field (never a
+// substring match: the same file also records a refusal).
+//   the Desktop's issuer record (v2_mvp qa_access_service.hpp record_rollover):
+//     security\qa_rollover-issuer-<API host>.json
+//     {"role":"issuer","public_key","mldsa_fpr","outcome":"enrolled"|"different_key_enrolled"}
+//   the Client's tester record (client\qa_rollover[.staging].json, shared/qa_hybrid.hpp):
+//     {"version":1,"role":"tester","ed25519","mldsa_fpr","outcome":"enrolled"|"different_key"|"closed"|"",...}
+// ENROLLED (the status flags) is outcome "enrolled" for THIS key in THAT role.
+// SETTLED (the seed's order guard) is any final outcome for this key: a key
+// the service already holds a fingerprint for (409) will never convert a
+// relationship made now either.
+function issuerRecordFor(s, publicKey) {
+  for (const n of recordNames(s.security, /^qa_rollover-issuer-.*\.json$/)) {
+    const j = readJson(path.join(s.security, n));
+    if (j && j.role === "issuer" && j.public_key === publicKey) return j;
+  }
+  return null;
 }
-function testerEnrolledHere(s, publicKey) {
+function testerRecordFor(s, publicKey) {
   const dir = path.join(s.data, "client");
-  return recordNames(dir, /^qa_rollover(\.staging)?\.json$/).some((n) => {
-    const t = fs.readFileSync(path.join(dir, n), "utf8");
-    return t.includes(publicKey) && /enrolled/.test(t);
-  });
+  for (const n of recordNames(dir, /^qa_rollover(\.staging)?\.json$/)) {
+    const j = readJson(path.join(dir, n));
+    if (j && j.role === "tester" && j.ed25519 === publicKey) return j;
+  }
+  return null;
 }
+export function issuerEnrolledHere(s, publicKey) { return issuerRecordFor(s, publicKey)?.outcome === "enrolled"; }
+export function testerEnrolledHere(s, publicKey) { return testerRecordFor(s, publicKey)?.outcome === "enrolled"; }
+function issuerSettledHere(s, publicKey) { return ["enrolled", "different_key_enrolled"].includes(issuerRecordFor(s, publicKey)?.outcome); }
+function testerSettledHere(s, publicKey) { return ["enrolled", "different_key", "closed"].includes(testerRecordFor(s, publicKey)?.outcome); }
 function storeSummary(file) {
   const j = readJson(file);
   if (!j || !Array.isArray(j.credentials)) return fs.existsSync(file) ? "unreadable" : "absent";
@@ -343,7 +363,9 @@ function status(s) {
     virule_processes_this_session: s.test ? [] : sessionProcesses(),
   };
   st.issuer_rollover_enrolled = !!cred.publicKey && issuerEnrolledHere(s, cred.publicKey);
+  st.issuer_rollover_outcome = (cred.publicKey && issuerRecordFor(s, cred.publicKey)?.outcome) || "none";
   st.tester_rollover_enrolled = !!cred.publicKey && testerEnrolledHere(s, cred.publicKey);
+  st.tester_rollover_outcome = (cred.publicKey && testerRecordFor(s, cred.publicKey)?.outcome) || "none";
   return st;
 }
 
@@ -429,7 +451,7 @@ async function developerInvite(s, o) {
   const org = o.org || state.organization_id, tester = o.tester || state.tester_id;
   if (!HEX32.test(org || "") || !HEX32.test(tester || "")) throw new Refusal("no picked game and tester (developer-pick) and no --org/--tester");
   const key = signingKey(s.security);
-  if (issuerEnrolledHere(s, key.publicKey)) {
+  if (issuerSettledHere(s, key.publicKey)) {
     throw new Refusal("this key has ALREADY made its issuer rollover here; a relationship created now would never convert (see INSTRUCTIONS: developer-reset-identity)");
   }
   const r = await post(s.api, "/v1/qa/invite", inviteBody(key, org, tester, o["organization-name"] || state.organization_name || "",
@@ -451,7 +473,7 @@ async function testerRedeem(s, o) {
   if (!invite || typeof invite.token !== "string") throw new Refusal("no invite.json in the handoff folder (developer-invite first)");
   const key = signingKey(s.security);
   if (key.publicKey === invite.developer_public_key) throw new Refusal("this is the DEVELOPER's machine key: an issuer never redeems its own invite; use the tester Windows user");
-  if (testerEnrolledHere(s, key.publicKey)) throw new Refusal("this key has ALREADY made its tester rollover here; a binding made now would never convert");
+  if (testerSettledHere(s, key.publicKey)) throw new Refusal("this key has ALREADY made its tester rollover here; a binding made now would never convert");
   const r = await post(s.api, "/v1/qa/redeem", redeemBody(key, invite.token));
   const b = r.body || {};
   if (r.status !== 200 || b.state !== "verified") throw new Refusal(`the redeem did not verify: ${r.status} ${JSON.stringify(b)}`);
