@@ -240,12 +240,14 @@ struct PendingAdminUpdate {
     bool shortcut = false;
     bool native_feedback = false;
     bool launch_after = false;    // the update-on-launch handoff: open the Admin once updated
+    bool from_page = false;       // a website-started operation: its native card shows from the start
     long long requested_utc = 0;
     std::string recorded_by;      // the client version that wrote it
 };
 // What the operation in flight asked for, for the pipeline's backstop gate.
 inline std::atomic<bool> g_native_feedback_requested{ false };
 inline std::atomic<bool> g_launch_after_requested{ false };
+inline std::atomic<bool> g_from_page_requested{ false };
 
 inline PendingAdminUpdate load_pending_admin_update() {
     PendingAdminUpdate p;
@@ -260,13 +262,15 @@ inline PendingAdminUpdate load_pending_admin_update() {
     p.shortcut = text.find("\"shortcut\":true") != std::string::npos;
     p.native_feedback = text.find("\"native_feedback\":true") != std::string::npos;
     p.launch_after = text.find("\"launch_after\":true") != std::string::npos;
+    p.from_page = text.find("\"from_page\":true") != std::string::npos;
     (void)json_scan::find_number_in(text, 0, text.size(), "requested_utc", p.requested_utc);
     (void)json_scan::find_string_in(text, 0, text.size(), "recorded_by", p.recorded_by);
     p.present = p.requested_utc > 0;
     return p;
 }
 
-inline bool save_pending_admin_update(bool shortcut, bool native_feedback, bool launch_after) {
+inline bool save_pending_admin_update(bool shortcut, bool native_feedback, bool launch_after,
+                                      bool from_page = false) {
     const auto file = paths::pending_admin_update_file();
     if (file.empty()) return false;
     std::error_code ec;
@@ -277,6 +281,8 @@ inline bool save_pending_admin_update(bool shortcut, bool native_feedback, bool 
     body += native_feedback ? "true" : "false";
     body += ",\"launch_after\":";
     body += launch_after ? "true" : "false";
+    body += ",\"from_page\":";
+    body += from_page ? "true" : "false";
     body += ",\"requested_utc\":" + std::to_string((long long)time(nullptr));
     body += ",\"recorded_by\":\"" VIRULE_CLIENT_VERSION_STRING "\"}";
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
@@ -539,6 +545,8 @@ inline bool admin_running() {
     return found;
 }
 
+inline HWND find_real_admin_window(); // below, with the other window proofs
+
 // The status block the bridge's status answer embeds. Version comes from
 // the authoritative install metadata (state.json is only its mirror) and
 // is reported only while the install actually exists. An empty version
@@ -553,6 +561,16 @@ inline std::string status_json() {
     out += ",\"version\":\"" + json_scan::json_escape(version) + "\"";
     out += ",\"running\":";
     out += (installed && admin_running()) ? "true" : "false";
+    // "open" (owner brief 2026-12-07: "Currently open must mean that the
+    // actual Desktop application is open, not that a process exists, a
+    // launch was requested, or installation is occurring in the
+    // background"): the REAL Desktop window is up (find_real_admin_window:
+    // "VIRULE Admin", ViruleAdminHost.exe in the managed directory, never a
+    // dialog, never the splash). `running` stays the process claim the
+    // update and close paths need (a windowless delivery host, a backup
+    // flush on close and a starting launcher all count there, never here).
+    out += ",\"open\":";
+    out += (installed && find_real_admin_window() != nullptr) ? "true" : "false";
     // The ONE install/update operation is in flight (page-driven, Settings,
     // or the launch handoff alike). virule.app reads this to show its
     // "Updating…" state instead of contradicting a live update; it also
@@ -679,6 +697,43 @@ inline void focus_running_admin() {
     if (hwnd == nullptr) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
+}
+
+// IS A DESKTOP SESSION UP OR STARTING (2026-12-07)? A managed virule.exe
+// (the launcher stays alive for the whole Desktop session, splash first)
+// or a visible managed window. Not the same question as admin_running():
+// a WINDOWLESS managed process (the headless `--resume-delivery` host the
+// Client or a closing Desktop starts to finish a delivery stage, or a
+// closing host's backup flush) is no Desktop session, and an Open against
+// it must launch the Desktop, never "focus" a window that does not exist.
+// The headless host takes no singleton, so the launch does not disturb it.
+inline bool desktop_session_present() {
+    if (find_running_admin_window() != nullptr) return true;
+    const std::wstring prefix = managed_admin_prefix();
+    if (prefix.empty()) return false;
+    bool found = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"virule.exe") != 0) continue;
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                      entry.th32ProcessID);
+            if (!proc) continue;
+            wchar_t image[MAX_PATH * 2] = {};
+            DWORD n = (DWORD)(sizeof(image) / sizeof(image[0]));
+            if (QueryFullProcessImageNameW(proc, 0, image, &n)) {
+                std::wstring path(image, n);
+                for (wchar_t& c : path) c = (wchar_t)towlower(c);
+                if (path.rfind(prefix, 0) == 0) found = true;
+            }
+            CloseHandle(proc);
+        } while (!found && Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 // THE LAST HOP'S PROOF (dead-air fix 2026-09-10). Every handoff in this
@@ -890,7 +945,7 @@ inline std::atomic<unsigned long long> g_last_admin_launch_tick{ 0 };
 
 inline bool open_installed_admin() {
     if (!admin_installed()) return false;
-    if (admin_running()) {
+    if (desktop_session_present()) {
         focus_running_admin();
         log::client("admin: already running; focused existing window");
         return true;
@@ -953,7 +1008,7 @@ inline bool launch_admin_watched(std::string& why) {
         why = "no managed Admin installation";
         return false;
     }
-    if (admin_running()) {
+    if (desktop_session_present()) {
         focus_running_admin();
         return true;
     }
@@ -982,7 +1037,7 @@ inline bool launch_admin_watched(std::string& why) {
         const DWORD waited = WaitForSingleObject(pi.hProcess, 500);
         if (waited == WAIT_OBJECT_0) {
             GetExitCodeProcess(pi.hProcess, &exit_code);
-            ok = admin_running();
+            ok = desktop_session_present();
             if (!ok) {
                 why = "virule.exe exited (code " + std::to_string(exit_code) +
                       ") before the Admin appeared";
@@ -1274,7 +1329,8 @@ inline std::string client_update_first(const Manifest& manifest, bool shortcut, 
         if (on_failed) on_failed();
         return "failed";
     }
-    if (!save_pending_admin_update(shortcut, native_feedback, launch_after)) {
+    if (!save_pending_admin_update(shortcut, native_feedback, launch_after,
+                                   g_from_page_requested.load())) {
         log::client("admin: the pending Admin update could not be recorded");
         if (on_failed) on_failed();
         return "failed";
@@ -2018,9 +2074,23 @@ inline std::string run_pipeline(bool shortcut, bool was_installed) {
 // branded native "Updating…" card, keeps it up through download / verify /
 // stage / replace, relaunches the updated Admin, and closes the card -
 // the user never stares at nothing and never reopens VIRULE by hand.
-// Page-driven operations (native_feedback = false) leave the visible flow
-// to the page, exactly as before.
-inline std::string run(bool shortcut, bool native_feedback = false) {
+//
+// `card_at_start` = A WEBSITE-STARTED OPERATION (owner brief 2026-12-07:
+// "When VIRULE is installing or updating, the branded native progress
+// window must be visible throughout the operation. Website feedback must
+// also accurately represent the operation."). The page's Install, Finish
+// installing and Update put this native card up from the operation's
+// first moment, in parallel with the page's own progress (the takeover's
+// grammar: the page renders IN PARALLEL, never instead), with the existing
+// lines: "Updating…" for an installed VIRULE, "Finishing up…" for a fresh
+// install (owner answer 2026-12-07). Every exit settles the card: it
+// retires only into a confirmed Desktop surface, an outcome with nothing
+// to launch closes it, and a failure resolves it into "Something went
+// wrong." while the page offers its Try again. This replaces the earlier,
+// never owner-attributed "page-driven operations leave the visible flow to
+// the page".
+inline std::string run(bool shortcut, bool native_feedback = false,
+                       bool card_at_start = false) {
     // EXPLICIT UNINSTALL WINS: once removal has begun, no install/update
     // may start (the bridge already refuses page/local requests; this is
     // the backstop for every internal caller).
@@ -2051,6 +2121,42 @@ inline std::string run(bool shortcut, bool native_feedback = false) {
     log::client(std::string("admin: ") + (was_installed ? "update" : "install") +
                 " requested" + (shortcut ? " (desktop shortcut)" : ""));
     g_native_feedback_requested.store(native_feedback);
+    g_from_page_requested.store(card_at_start);
+    if (card_at_start && !result_card::is_working_visible()) {
+        // A live Working card (a Setup takeover's "Finishing up…") is
+        // ADOPTED, never destroyed and reshown (the v0.7.4 rule). Any OTHER
+        // card still on screen (a 10 s "Something went wrong." from the try
+        // before, the standalone card a page operation supersedes, which
+        // closes asynchronously) would make show_working a silent no-op, so
+        // it is closed and the Working card retried until it exists, the
+        // takeover's bounded show_working_retry.
+        const char* line = was_installed ? "Updating\xE2\x80\xA6" : "Finishing up\xE2\x80\xA6";
+        for (int i = 0; i < 12 && !result_card::is_working_visible(); ++i) {
+            if (result_card::is_visible()) {
+                result_card::close();
+                result_card::wait_closed(1000);
+            }
+            result_card::show_working(line, "");
+            for (int j = 0; j < 10 && !result_card::is_working_visible(); ++j) Sleep(50);
+        }
+        if (!result_card::is_working_visible()) {
+            log::client("admin: the native card for the website operation could not be shown");
+        }
+    }
+    // An exit with no Desktop to retire into: nothing left to show closes
+    // the card; a failure resolves it in place.
+    auto settle_card = [card_at_start](bool failed) {
+        if (!card_at_start || !result_card::is_working_visible()) return;
+        if (failed) result_card::update("Something went wrong.", "");
+        else result_card::close();
+    };
+    // THE CLIENT UPDATES ITSELF FIRST ("client_update"): its swap waits for
+    // a safe point, and a visible card is never one (self_update_safe_point),
+    // so the card is released here; the new client puts it up again from
+    // the record (`from_page`). Holding it would hold the swap forever.
+    auto release_for_client_update = [card_at_start]() {
+        if (card_at_start && result_card::is_visible()) result_card::close();
+    };
     if (g_on_user_operation) g_on_user_operation(); // the client checks itself too
 
     // THE CLIENT THE APPROVED ADMIN NEEDS, decided BEFORE any Admin is
@@ -2066,8 +2172,12 @@ inline std::string run(bool shortcut, bool native_feedback = false) {
             note_client_requirement(m);
             remember_manifest(m);
             if (m.client_too_old) {
-                return client_update_first(m, shortcut, native_feedback, g_launch_after_requested.load(),
-                                           [] { broadcast_result("failed", ""); });
+                const std::string first = client_update_first(m, shortcut, native_feedback,
+                                                              g_launch_after_requested.load(),
+                                                              [] { broadcast_result("failed", ""); });
+                if (first == "failed") settle_card(true);
+                else release_for_client_update();
+                return first;
             }
         }
         // A fetch that failed is stated by the pipeline below, as before.
@@ -2086,6 +2196,9 @@ inline std::string run(bool shortcut, bool native_feedback = false) {
         Sleep(4000); // the approved shutdown-message grace
         if (!close_running_admin(25000)) {
             log::client("admin: the Admin did not close; nothing changed");
+            // The Desktop is still open and the page shows its own
+            // "Close VIRULE to update." with Try again: nothing to hold.
+            settle_card(false);
             broadcast_result("admin_running", "");
             return "admin_running";
         }
@@ -2127,6 +2240,7 @@ inline std::string run(bool shortcut, bool native_feedback = false) {
         // An update of an Admin that was already closed leaves the user
         // where they are (the caller may still choose to launch: the
         // launch handoff does).
+        if (!closed_admin_for_update) settle_card(false);
     } else if (closed_admin_for_update) {
         // The update failed AFTER the Admin was closed for it. The
         // known-good install is untouched (atomic placement), so bring
@@ -2139,6 +2253,17 @@ inline std::string run(bool shortcut, bool native_feedback = false) {
         if (native_feedback && result_card::is_working_visible()) {
             result_card::update("Something went wrong.", "");
         }
+    } else if (state == "client_update") {
+        // The pipeline's own backstop found the client too old: as above.
+        release_for_client_update();
+    } else if (state == "admin_running") {
+        // The Desktop is open and stays open; the page says "Close VIRULE
+        // to update." with Try again.
+        settle_card(false);
+    } else {
+        // A failed install, or a failed update of a closed Desktop: nothing
+        // was launched and nothing changed; the page offers Try again.
+        settle_card(true);
     }
     return state;
 }
@@ -2170,8 +2295,11 @@ inline void launch_after_update_handoff() {
     // The virule.exe that handed off exits within moments; a bounded wait
     // covers it. Anything still running past it is a REAL Admin session
     // (which is never interrupted): focus it and stand down.
-    for (int i = 0; i < 40 && admin_running(); ++i) Sleep(250);
-    if (admin_running()) {
+    // A windowless managed process (the headless delivery host) is no
+    // Desktop session and is not waited on here (2026-12-07); whether the
+    // update may proceed beside it is run()'s close step, unchanged.
+    for (int i = 0; i < 40 && desktop_session_present(); ++i) Sleep(250);
+    if (desktop_session_present()) {
         result_card::close();
         focus_running_admin();
         return;
@@ -2223,9 +2351,11 @@ inline void launch_after_update_handoff() {
         retire_card_into_admin_surface();
     } else if (state == "client_update") {
         // This client updates itself first; the NEW client runs the Admin
-        // update from the record and launches the Admin (launch_after).
-        // This card goes with this process at the swap; the new client's
-        // own card follows within moments.
+        // update from the record and launches the Admin (launch_after),
+        // with its own "Updating…" card. The swap waits for a safe point and
+        // a visible card is never one, so this card is released now
+        // (holding it held the swap, and the card, forever).
+        result_card::close();
         log::client("admin: launch handoff waits for the client's own update; the new client finishes it");
     } else if (state == "busy") {
         // Another operation owns the lifecycle; its own feedback covers it.
@@ -2260,7 +2390,7 @@ inline void open_admin_without_update() {
         log::client("admin: launch request during an active update; joining it");
         return;
     }
-    if (!admin_running()) {
+    if (!desktop_session_present()) {
         (void)open_installed_admin();
         return;
     }
@@ -2269,7 +2399,7 @@ inline void open_admin_without_update() {
     for (int i = 0; i < 40; ++i) {
         Sleep(250);
         if (g_busy.load() || bridge::g_uninstalling.load()) return;
-        if (!admin_running()) {
+        if (!desktop_session_present()) {
             log::client("admin: the focused Admin was exiting; launching it");
             g_last_admin_launch_tick.store(0);
             (void)open_installed_admin();
@@ -2324,7 +2454,8 @@ inline void resume_pending_update() {
         }
         return;
     }
-    (void)run(p.shortcut, p.native_feedback);
+    g_from_page_requested.store(p.from_page);
+    (void)run(p.shortcut, p.native_feedback, p.from_page);
 }
 
 } // namespace vclient::admin_install

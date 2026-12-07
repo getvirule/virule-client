@@ -44,6 +44,9 @@ import { TEST_CLIENT, requireTestBuild, signedFor } from "./pqc_test_sign.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const exeArg = process.argv.find((a) => a.startsWith("--exe="));
+// Watches the Client's lifecycle card window (class ViruleClientResultWindow) for N seconds:
+// prints "seen=1|0 last=1|0" (EnumWindows; FindWindow is unreliable for this class).
+const CARD_WATCH = path.join(path.dirname(fileURLToPath(import.meta.url)), "card_watch.ps1");
 requireTestBuild();
 const SOURCE_EXE = exeArg ? path.resolve(exeArg.slice(6)) : TEST_CLIENT;
 const SANDBOX = path.join(os.tmpdir(), "virule-client-requirement-sandbox");
@@ -84,10 +87,11 @@ function parseFrames(buf) {
   }
   return [messages, buf.slice(i)];
 }
-function connect() {
+function connect(origin = null) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(PORT, "127.0.0.1", () => {
       socket.write([`GET /v1 HTTP/1.1`, `Host: 127.0.0.1:${PORT}`, "Upgrade: websocket", "Connection: Upgrade",
+        ...(origin ? [`Origin: ${origin}`] : []),
         `Sec-WebSocket-Key: ${wsKey()}`, "Sec-WebSocket-Version: 13"].join("\r\n") + "\r\n\r\n");
     });
     let buffer = Buffer.alloc(0);
@@ -282,6 +286,35 @@ try {
   const st2 = await localAsk('{"type":"status"}', '"type":"status"');
   check("...and status no longer claims an update in flight", !!st2 && /"updating":false/.test(st2), st2);
   check("...still no package fetch", packageFetches === 0, String(packageFetches));
+
+  // 3b. A WEBSITE update while this client is too old (owner brief 2026-12-07,
+  // docs/specs/UIUX.md law 8): the native card is up from the first moment,
+  // then RELEASED for the client's own swap (a visible card is never a safe
+  // point), and the record keeps the request's origin for the new client.
+  const watcher = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", CARD_WATCH, "8"], { stdio: ["ignore", "pipe", "ignore"] });
+  let watchOut = "";
+  watcher.stdout.on("data", (d) => { watchOut += d; });
+  await sleep(1500);
+  const page = await connect("http://127.0.0.1:5173");
+  await page.next(); // hello
+  page.sendText('{"type":"admin_install","shortcut":false,"capability":"dev_tools"}');
+  let pageAck = null;
+  for (let i = 0; i < 20 && !pageAck; i++) { const m = await page.next(1000); if (m && m.includes("admin_install_started")) pageAck = m; }
+  check("a WEBSITE admin_install is accepted while the client is too old", !!pageAck, pageAck);
+  let recorded3 = false;
+  for (let i = 0; i < 40 && !recorded3; i++) { await sleep(250); recorded3 = fs.existsSync(PENDING); }
+  const rec3 = recorded3 ? JSON.parse(fs.readFileSync(PENDING, "utf8")) : {};
+  check("...recorded with from_page:true (the new client shows the card again)", rec3.from_page === true, JSON.stringify(rec3));
+  await new Promise((r) => watcher.once("exit", r));
+  page.end();
+  check("...the native card was shown from the first moment", /seen=1/.test(watchOut), watchOut.trim());
+  check("...and RELEASED for the swap (no card left on screen)", /last=0/.test(watchOut), watchOut.trim());
+  await stopClient();
+  check("the same client version starts again (3b cleanup)", await startClient(manifestUrl));
+  await requireSandbox("3b cleanup");
+  let gone3 = false;
+  for (let i = 0; i < 40 && !gone3; i++) { await sleep(250); gone3 = !fs.existsSync(PENDING); }
+  check("...its own 3b record is discarded", gone3);
 
   // 4. A manifest this client satisfies installs as before (the package is fetched).
   minimumClient = "";

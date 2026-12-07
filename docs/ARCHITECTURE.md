@@ -231,7 +231,7 @@ in both components).
 | page | `{"type":"qa_accept","token":"<invite token>"}` | asynchronous QA redemption (below) |
 | page/local | `{"type":"admin_install","shortcut":true\|false,"capability":"dev_tools"\|"evaluator"}` | the verified staged Admin install/update (below). From a PAGE the entry point's `capability` (absent or unrecognized = `dev_tools`) is RECORDED as the request is accepted, before the pipeline runs (v0.9.9). A LOCAL sender is the Admin's own Settings Update through its host: shortcut always false, and it records no capability |
 | page/local | `{"type":"capability_enable","capability":"dev_tools"\|"evaluator"}` | adds one installed capability to an existing installation, never removing another and never reinstalling (v0.9.9); answers `{"type":"capability_enabled","capability","enabled":{"dev_tools","evaluator"}}`, an unknown or missing capability answers `error`; refused while uninstalling and during the self-update drain; a change pushes `status` to pages at once |
-| page | `{"type":"admin_open"}` | launch the managed Admin installation, and nothing else |
+| page | `{"type":"admin_open"}` | launch the managed Admin installation, and nothing else. A Desktop session already up or starting (a managed virule.exe, or a visible managed window) is focused, never launched twice; a WINDOWLESS managed process alone (the headless `--resume-delivery` host, which takes no singleton) is no session, so the Desktop is launched beside it and the delivery continues (0.9.38, `admin_install::desktop_session_present`) |
 | page | `{"type":"surface_ack"}` | the page states its next feedback view is rendered and active (the Setup takeover's browser acknowledgement) |
 | page | `{"type":"uninstall","nonce","timestamp","signature","hybrid_signature","delete_data"}` | VIRULE uninstall after verification of `hybrid_signature` ONLY (the legacy `signature` is for older Clients and is ignored; a frame without the hybrid field answers `error`); `delete_data` (default false) is the explicit destructive option. The one page frame allowed over 4 KB, up to 5120 bytes |
 | local | `{"type":"qa_verify_url","token"}` | a second instance forwarding a `virule://` launch |
@@ -276,10 +276,17 @@ while pages are connected plus immediate pushes at operation boundaries
 converge in about a second instead of their 15 s poll, which stays as the
 convergence backstop. Local control connections never receive pushes.
 The status answer carries `"uninstalling":bool` and the `"admin"` block
-`{"installed":bool,"version":"...","running":bool,"updating":bool}` - the
+`{"installed":bool,"version":"...","running":bool,"open":bool,"updating":bool}` - the
 managed installation only (below); a development tree is never reported,
 and an EMPTY version with installed:true means genuinely unknown (never
-to be rendered as a currency claim).
+to be rendered as a currency claim). `running` is the PROCESS claim (any
+process under the managed Admin directory: the Desktop, a starting
+launcher, the windowless `--resume-delivery` host, a closing host's backup
+flush), which the update and close paths need. `open` (0.9.38, owner brief
+2026-12-07: "Currently open must mean that the actual Desktop application
+is open") is the WINDOW claim: the real Desktop window ("VIRULE Admin",
+ViruleAdminHost.exe in the managed directory, never a dialog or the splash)
+is up. The site's "Currently open" and its Update offer key on `open`.
 Everything else answers `{"type":"error"}`. Page frames over 4 KB (except
 a text `uninstall` frame up to 5120 bytes, `kMaxUninstallFrameBytes`; the
 length arrives before the type, so such a frame is read and then dropped
@@ -1634,8 +1641,8 @@ surfaces, and Setup is never released into neither.
   "Finishing up…", UNCONDITIONALLY; a live page renders its own progress
   IN PARALLEL, never instead. A QA_ACCEPT continuation resolves to
   "You're all set." and closes itself while a live page still receives
-  the result push. An INSTALL_ADMIN takeover holds the card through
-  "Installing…"/"Updating…" until the installation completes and the
+  the result push. An INSTALL_ADMIN takeover holds the card ("Finishing
+  up…" throughout) until the installation completes and the
   launched Admin is VISIBLE; envelope-driven and page-driven installs
   converge on the ONE `g_busy` operation whichever starts first, and an
   already-current installed Admin short-circuits to a watched open (never
@@ -1696,9 +1703,17 @@ the bound simply releases the card. The 8 s watch itself
 (`launch_admin_watched`) ends early on the existence proof (2026-09-10):
 it is a failure detector, and a visible managed-Admin window leaves
 nothing to detect. A launch with no window still burns the full watch
-exactly as before. virule.exe's splash is unchanged: it never steals
-focus on a normal launch; the client, already holding the foreground,
-gives it away. The takeover's `busy` hold and the site's
+exactly as before. virule.exe's splash (OWNER RULING 2026-12-07, replacing
+"it never steals focus"): it comes to the foreground ONCE when first shown,
+by the family's surfacing (attach to the foreground thread, a topmost
+pulse, never left topmost), and grants the Desktop host the foreground;
+it retires by the same rule as this helper, handing the foreground to its
+successor (the Desktop window, or this client's card on the update
+handoff) and going only once that successor holds it, bounded at 3 s.
+A launch this client starts from the background (the website's Open, an
+update relaunch) therefore reaches the front too. The rationale below
+describes the v0.8.1/0.8.2 splash, which was a NON-ACTIVATING tool window
+(`SW_SHOWNA`); the presentation proof here is unchanged. The takeover's `busy` hold and the site's
 `adminInstalling` timeout are a MATCHED PAIR at 45 minutes (~1 Mbit/s
 floor for the ~308 MiB package; the HTTP layer's 60 s per-read timeout
 ends a dead transfer long before either fires); raise both together or
@@ -1757,6 +1772,27 @@ user-initiated launch of an out-of-date managed Admin is handed over by
 virule.exe as the local-only `admin_launch` bridge message: the client
 updates first (same card) and launches only the new Admin; a failed update
 never blocks the launch.
+
+A WEBSITE-STARTED OPERATION SHOWS THE SAME NATIVE CARD (owner brief
+2026-12-07, 0.9.38; it replaces the never owner-attributed "page-driven
+operations leave the visible flow to the page"). The page's Install,
+Finish installing and Update run `admin_install::run` with
+`card_at_start`: the card is up from the operation's first moment, in
+parallel with the page, "Updating…" for an installed VIRULE and
+"Finishing up…" for a fresh install (owner answer 2026-12-07), adopting
+a live takeover card rather than replacing it. Every exit settles it: a
+launched Desktop retires it through `retire_card_into_admin_surface`; an
+outcome with nothing to launch (the Desktop refused to close, an update
+of a Desktop that was already closed) closes it; a failure with nothing
+closed resolves it to "Something went wrong." while the page offers its
+Try again; the Desktop refusing to close closes it (the page says "Close
+VIRULE to update."); the client-too-old path ("client_update") RELEASES it,
+because the client's own swap waits for a safe point and a visible card is
+never one, and keeps the request's origin in `pending_admin_update.json`
+(`from_page`), so the new client puts the card up again (the update-on-launch
+handoff releases its card the same way). A non-Working card still on screen
+when a website operation starts (a 10 s failure result, a superseded
+standalone card) is closed and the Working card retried until it exists. The state table: `VIRULE/docs/specs/UIUX.md` product-wide law 8.
 
 LAUNCH-TIME LOOP BREAKER, PERSISTED (P2 hardening, v0.7.2): a failed
 launch-time transaction records ONE hold in state.json

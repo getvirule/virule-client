@@ -1169,22 +1169,25 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
         // The verified staged pipeline runs off the connection thread. Once
         // accepted it finishes even if every page closes (g_busy keeps the
         // idle-exit policy from ending the process mid-operation), and a
-        // fresh install still launches the Admin at the end. A LOCAL
-        // caller is the Admin's own Settings Update: the client owns the
-        // visible feedback there (the native "Updating…" card after the
-        // Admin closes - the dead-air fix); a page-driven operation leaves
-        // the visible flow to the page - and REVOKES any standalone Setup
+        // fresh install still launches the Admin at the end. The client
+        // owns native feedback for BOTH callers: a LOCAL caller (the
+        // Admin's own Settings Update) gets the native "Updating…" card
+        // after the Admin closes (the dead-air fix); a page-driven
+        // operation gets it from its first moment, in parallel with the
+        // page (owner brief 2026-12-07, admin_install::run). A page-driven
+        // operation also REVOKES any standalone Setup
         // conclusion (P1 2026-09-04: a browser that was asleep or closed
         // during the takeover grace delivers its pending INSTALL_ADMIN
         // late; the page owns the flow from that moment and a standing
         // standalone card must close, never stand beside it).
         if (from_page) vclient::takeover::supersede_standalone();
-        struct Arg { bool shortcut; bool native_feedback; };
-        auto* arg = new Arg{ shortcut, !from_page };
+        struct Arg { bool shortcut; bool from_page; };
+        auto* arg = new Arg{ shortcut, from_page };
         HANDLE h = CreateThread(nullptr, 0,
             [](LPVOID p) -> DWORD {
                 Arg* a = (Arg*)p;
-                vclient::admin_install::run(a->shortcut, a->native_feedback);
+                vclient::admin_install::run(a->shortcut, /*native_feedback=*/true,
+                                            /*card_at_start=*/a->from_page);
                 delete a;
                 return 0;
             },
