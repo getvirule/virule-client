@@ -1722,9 +1722,12 @@ neither.
   merely-connected idle page is NOT an operation and does not suppress
   this) -> the standalone branded card with the ONE explicit
   `[ Continue ]` action. Its line never claims completion before there is
-  one (owner brief 2026-10-19): "Finish installing from the site" while
-  VIRULE (the managed Admin) is not installed, whose site action reads
-  Finish installing; "VIRULE is ready" only when it is. Only that click
+  one: "Finish installing from the site" while VIRULE (the managed
+  Admin) is not installed, whose site action reads Install VIRULE;
+  "VIRULE is ready" only when it is. (Agent wording, client 0.9.10
+  ee04a58; the "owner brief 2026-10-19" it cited is not recorded. The
+  site's matching "Finish installing", site 510970c, was reversed by the
+  owner 2026-12-07.) Only that click
   opens a browser: THIS BUILD'S site (`env::kSiteUrl`: virule.app in
   production, the staging origin in a staging build), in the Windows
   default; the homepage's continuous detection then resolves the
@@ -1776,7 +1779,7 @@ never blocks the launch.
 A WEBSITE-STARTED OPERATION SHOWS THE SAME NATIVE CARD (owner brief
 2026-12-07, 0.9.38; it replaces the never owner-attributed "page-driven
 operations leave the visible flow to the page"). The page's Install,
-Finish installing and Update run `admin_install::run` with
+Install VIRULE and Update run `admin_install::run` with
 `card_at_start`: the card is up from the operation's first moment, in
 parallel with the page, "Updating…" for an installed VIRULE and
 "Finishing up…" for a fresh install (owner answer 2026-12-07), adopting
@@ -1964,7 +1967,7 @@ list):
   (the site hands Setup a `dev_tools` envelope only for Get VIRULE Dev
   Tools, and the pinned Setup normalizes the envelope, so this is the one
   fact it can carry). NEVER recorded by a page `admin_install` without
-  `enroll_developer` (the homepage's Update and Finish installing), a local
+  `enroll_developer` (the homepage's Update and Install VIRULE), a local
   `admin_install` (Settings Update), the launch update, the one-time
   capability migration, a sign-in, or Dev Tools already recorded on the
   installation. Recording `dev_tools` in the capability record
