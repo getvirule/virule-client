@@ -1263,12 +1263,18 @@ void serve(const std::string& initial_qa_token, bool register_protocol,
             vclient::evidence::ee::root_under(vclient::paths::virule_data_root()),
             assignment_id);
     };
-    // A page's uninstall authorization: the hybrid `client` document only
+    // A page's uninstall authorization: a challenge of THIS process, then the
+    // hybrid `client` document bound to that challenge and to the choice
     // (post-quantum spec section 9); the refusal reason is logged, the page
     // gets the bridge's ordinary error.
-    callbacks.uninstall_authorized = [](const std::string& nonce, const std::string& timestamp,
+    callbacks.uninstall_challenge = []() {
+        return vclient::uninstall_authorization::issue_challenge();
+    };
+    callbacks.uninstall_authorized = [](const std::string& challenge, int delete_data,
+                                        const std::string& timestamp,
                                         const std::string& hybrid_signature) {
-        const auto verdict = vclient::uninstall_authorization::check(nonce, timestamp, hybrid_signature);
+        const auto verdict = vclient::uninstall_authorization::check(challenge, delete_data, timestamp,
+                                                                     hybrid_signature);
         if (verdict != vclient::uninstall_authorization::Verdict::Accepted) {
             vclient::log::client(std::string("bridge: uninstall authorization refused (") +
                                  vclient::uninstall_authorization::verdict_name(verdict) + ")");

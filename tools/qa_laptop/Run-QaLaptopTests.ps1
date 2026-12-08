@@ -240,11 +240,11 @@ function Invoke-UninstallWatch([string]$name, [bool]$deleteData) {
     $exe = Join-Path $env:LOCALAPPDATA 'Programs\VIRULE\virule-client.exe'
     if ((Get-PortOwner) -ine $exe) { Say "REFUSED $name : this user's VIRULE Client is not the one running on port 47612 (owner: $(Get-PortOwner))."; return }
     if (-not (Test-StagingBinary $exe)) { Say "REFUSED $name : the installed Client is not a STAGING build."; return }
-    # A Client that lists the `uninstall_h1` capability accepts ONLY the
-    # hybrid authorization (src/client/bridge.hpp, uninstall_authorization.hpp),
-    # so its "accepted" line below is the hybrid one.
+    # A Client that lists the `uninstall_c1` capability (0.9.39; `uninstall_h1`
+    # before it) accepts ONLY the hybrid authorization (src/client/bridge.hpp,
+    # uninstall_authorization.hpp), so its "accepted" line below is the hybrid one.
     $b = [IO.File]::ReadAllBytes($exe)
-    $advertisesH1 = [Text.Encoding]::ASCII.GetString($b).Contains('"uninstall_h1"')
+    $bt = [Text.Encoding]::ASCII.GetString($b); $advertisesH1 = $bt.Contains('"uninstall_c1"') -or $bt.Contains('"uninstall_h1"'); $bt = $null
     $b = $null
     Save-Registry (Join-Path $dir 'registry-before')
     $clientLog = Join-Path $env:LOCALAPPDATA 'VIRULE\client\logs\virule-client.log'
@@ -288,7 +288,7 @@ function Invoke-UninstallWatch([string]$name, [bool]$deleteData) {
     $mode = if ($deleteData) { 'delete local data' } else { 'keep local data' }
     $data = Join-Path $env:LOCALAPPDATA 'VIRULE'
     $checks = [ordered]@{
-        'the installed Client lists the uninstall_h1 capability (it accepts only the hybrid authorization)' = $advertisesH1
+        'the installed Client lists the uninstall_c1 (or older uninstall_h1) capability (it accepts only the hybrid authorization)' = $advertisesH1
         "the uninstall finished ($outcome)" = ($outcome -eq 'complete')
         "the Client accepted the HYBRID authorization: 'bridge: verified uninstall authorization accepted ($mode)'" = [bool]($clientLines | Where-Object { $_ -like "*bridge: verified uninstall authorization accepted ($mode)*" })
         'no authorization refusal was logged' = -not [bool]($clientLines | Where-Object { $_ -like '*uninstall authorization refused*' -or $_ -like '*uninstall refused (invalid authorization)*' })

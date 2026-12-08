@@ -55,11 +55,15 @@
 //   - Privileged operations carry their own authorization on top of the
 //     origin check: QA credential writes require a service-minted,
 //     expiring, single-use invitation token that the VIRULE service
-//     validates at redemption; uninstall requires a fresh HYBRID signed
-//     authorization from the VIRULE service verified against this build's
-//     `client` hybrid key (client/uninstall_authorization.hpp, wired in as
-//     Callbacks::uninstall_authorized). The bridge itself never trusts a
-//     bare localhost caller with a destructive action.
+//     validates at redemption; uninstall requires a HYBRID signed
+//     authorization from the VIRULE service bound to a single-use challenge
+//     of THIS process and to the keep-or-delete choice, verified against
+//     this build's `client` hybrid key (client/uninstall_authorization.hpp,
+//     wired in as Callbacks::uninstall_challenge and
+//     Callbacks::uninstall_authorized). The service signature is not
+//     consent: consent is the person's action on the allowed-origin page.
+//     The bridge itself never trusts a bare localhost caller with a
+//     destructive action.
 //
 // MESSAGES (text frames, JSON). An invite token is either the current
 // 32-character Base64URL mint or the legacy 64-lowercase-hex mint
@@ -75,15 +79,28 @@
 //                                       Tools, never an Update or an Open)
 //                    {"type":"admin_open"}
 //                    {"type":"capability_enable","capability":"dev_tools"|"evaluator"}
-//                    {"type":"uninstall","nonce":"<32 hex>",
-//                     "timestamp":"<UTC>","signature":"<128 hex>",
+//                    {"type":"uninstall_challenge"}
+//                                      (2026-12-08: a fresh single-use challenge
+//                                       from THIS Client process, answered
+//                                       {"type":"uninstall_challenge",
+//                                        "challenge":"<64 hex>"}; refused while
+//                                       an uninstall or a self-update drain runs,
+//                                       or when nothing is wired, e.g. Setup)
+//                    {"type":"uninstall","challenge":"<64 hex>",
+//                     "timestamp":"<UTC>",
 //                     "hybrid_signature":"vh1.<kid>.<ed25519>.<ml-dsa-65>",
 //                     "delete_data":true|false}
-//                                      (post-quantum spec section 9: ONLY
-//                                       hybrid_signature is verified; the legacy
-//                                       signature is for older Clients and is
-//                                       ignored here. The one page frame allowed
-//                                       past kMaxFrameBytes, up to
+//                                      (post-quantum spec section 9: the hybrid
+//                                       `client` document over
+//                                       virule-client-uninstall.h2|kid|challenge|
+//                                       keep|delete|timestamp, bound to a live
+//                                       challenge of this process and to the
+//                                       choice; delete_data is read ONCE and that
+//                                       one value is both verified and acted on.
+//                                       Frames without a challenge (the older
+//                                       .h1 and legacy forms) are refused. The
+//                                       one page frame allowed past
+//                                       kMaxFrameBytes, up to
 //                                       kMaxUninstallFrameBytes.)
 //                    {"type":"surface_ack"}      (page: next view is rendered)
 //   local -> client  {"type":"qa_verify_url","token":"<invite token>"} (2nd instance)
@@ -146,10 +163,11 @@
 //                       capabilities - the P1 status push, 2026-09-04.
 //                       Pages treat any status frame as the current truth;
 //                       polling remains the backstop. "capabilities" is the
-//                       client's protocol feature list ("uninstall_h1": this
-//                       Client takes, and requires, the hybrid uninstall
-//                       authorization, so the page forwards hybrid_signature
-//                       only when it is listed); "enabled" is the
+//                       client's protocol feature list ("uninstall_c1": this
+//                       Client takes, and requires, the challenge-bound hybrid
+//                       uninstall authorization, so the page asks it for a
+//                       challenge first; it replaced "uninstall_h1", which
+//                       older Clients list); "enabled" is the
 //                       INSTALLED capability record, installed_capabilities.hpp.)
 //                    {"type":"accepted"}
 //                    {"type":"admin_install_started"} / {"type":"admin_opened"}
@@ -301,12 +319,19 @@ struct Callbacks {
     // evidence_status JSON message (shared/evidence_queue.hpp status_json,
     // bounded inside kMaxFrameBytes); a read only, it never delivers.
     std::function<std::string(const std::string& assignment_id)> evidence_status_json;
-    // Verifies a page's uninstall authorization (nonce, timestamp and the
-    // hybrid signature; client/uninstall_authorization.hpp check, which
-    // also consumes the nonce). Kept out of this header so Setup, which
-    // compiles it, never links OpenSSL. UNSET = every page uninstall is
-    // refused (fail closed).
-    std::function<bool(const std::string& nonce, const std::string& timestamp,
+    // Issues a fresh single-use uninstall challenge of this process
+    // (client/uninstall_authorization.hpp issue_challenge); "" = none
+    // available. UNSET (Setup) = every challenge request is refused.
+    std::function<std::string()> uninstall_challenge;
+    // Verifies a page's uninstall authorization: the challenge (CONSUMED
+    // here, at its first presentation, whatever the outcome), the parsed
+    // delete_data choice (-1 malformed, 0 keep, 1 delete; the SAME value the
+    // bridge then acts on), the timestamp and the hybrid signature
+    // (client/uninstall_authorization.hpp check). Kept out of this header so
+    // Setup, which compiles it, never links OpenSSL. UNSET = every page
+    // uninstall is refused (fail closed).
+    std::function<bool(const std::string& challenge, int delete_data,
+                       const std::string& timestamp,
                        const std::string& hybrid_signature)> uninstall_authorized;
     // A verified uninstall authorization arrived from a page. The flag is
     // the page's explicit Delete local data choice; false (the default)
@@ -414,8 +439,10 @@ struct PageConn {
 inline std::mutex g_pages_mutex;
 inline std::vector<PageConn*> g_pages;
 
-// (Uninstall replay protection, the nonces accepted this run, lives with the
-// authorization check: client/uninstall_authorization.hpp NonceLedger.)
+// (Uninstall replay protection lives with the authorization check:
+// client/uninstall_authorization.hpp ChallengeStore, the single-use
+// challenges this process issued, valid 120 s, at most 8, each consumed at
+// its first presentation.)
 
 inline bool send_all(SOCKET s, const char* data, size_t n) {
     size_t sent = 0;
@@ -511,7 +538,7 @@ inline std::string build_status_message(const std::string& admin_json) {
         : (long long)((GetTickCount64() - qa_tick) / 1000ull);
     return std::string("{\"type\":\"status\",\"v\":1,\"version\":\"") +
         VIRULE_CLIENT_VERSION_STRING +
-        "\",\"capabilities\":[\"qa\",\"admin\",\"uninstall\",\"uninstall_h1\"],\"pages\":" +
+        "\",\"capabilities\":[\"qa\",\"admin\",\"uninstall\",\"uninstall_c1\"],\"pages\":" +
         std::to_string(open_page_count()) +
         ",\"qa_last_s\":" + std::to_string(qa_last_s) +
         ",\"uninstalling\":" + (g_uninstalling.load() ? "true" : "false") +
@@ -643,18 +670,47 @@ inline bool origin_allowed(const std::string& origin) {
     return env::origin_allowed(origin);
 }
 
-// The uninstall authorization: a fresh service-signed statement that a
-// VIRULE-owned page requested removal, verified by the serving Client's
-// wired check (Callbacks::uninstall_authorized ->
+// The page's keep-or-delete choice, read ONCE (post-quantum spec section 9):
+// the raw key text "delete_data" must occur exactly once in the frame (any
+// occurrence counts, even inside another string: fail closed), followed by
+// ':' (optional spaces around it), the literal true or false, and a
+// boundary (',', '}' or whitespace). Returns 1 delete, 0 keep, -1 anything
+// else. That one value is what the authorization must be signed for AND
+// what the uninstall then does.
+inline int parse_uninstall_delete_data(const std::string& payload) {
+    static const std::string key = "\"delete_data\"";
+    const size_t at = payload.find(key);
+    if (at == std::string::npos || payload.find(key, at + 1) != std::string::npos) return -1;
+    size_t p = at + key.size();
+    auto ws = [&](size_t i) { return i < payload.size() && (payload[i] == ' ' || payload[i] == '\t' ||
+                                                            payload[i] == '\r' || payload[i] == '\n'); };
+    while (ws(p)) ++p;
+    if (p >= payload.size() || payload[p] != ':') return -1;
+    ++p;
+    while (ws(p)) ++p;
+    int value = -1;
+    if (payload.compare(p, 4, "true") == 0) { value = 1; p += 4; }
+    else if (payload.compare(p, 5, "false") == 0) { value = 0; p += 5; }
+    else return -1;
+    if (p >= payload.size()) return -1;
+    if (!(payload[p] == ',' || payload[p] == '}' || ws(p))) return -1;
+    return value;
+}
+
+// The uninstall authorization: a fresh service-signed statement bound to a
+// live challenge of THIS process and to the choice, verified by the serving
+// Client's wired check (Callbacks::uninstall_authorized ->
 // client/uninstall_authorization.hpp: the HYBRID
-//   virule-client-uninstall.h1|<kid>|<32 hex nonce>|<canonical UTC timestamp>
-// under this build's `client` key, the timestamp within 600 seconds of local
-// UTC, a replayed nonce refused). Nothing wired = refused.
-inline bool uninstall_authorization_valid(const std::string& nonce,
+//   virule-client-uninstall.h2|<kid>|<challenge>|<keep|delete>|<timestamp>
+// under this build's `client` key; the challenge consumed at its first
+// presentation). It proves the service issued it for this challenge and
+// this choice; consent is the person's own action on the page. Nothing
+// wired = refused.
+inline bool uninstall_authorization_valid(const std::string& challenge, int delete_data,
                                           const std::string& timestamp,
                                           const std::string& hybrid_signature) {
     return g_callbacks.uninstall_authorized &&
-           g_callbacks.uninstall_authorized(nonce, timestamp, hybrid_signature);
+           g_callbacks.uninstall_authorized(challenge, delete_data, timestamp, hybrid_signature);
 }
 
 // Whether a PAGE frame longer than kMaxFrameBytes (already bounded by
@@ -798,7 +854,8 @@ inline void handle_client(SOCKET client) {
                    (type == "admin_install" || type == "admin_launch" ||
                     type == "admin_open" || type == "assignment_open" || type == "capability_enable" ||
                     type == "qa_accept" ||
-                    type == "qa_verify_url" || type == "setup_takeover")) {
+                    type == "qa_verify_url" || type == "setup_takeover" ||
+                    type == "uninstall_challenge")) {
             // ORDERED TEARDOWN: once an explicit uninstall has begun, no
             // lifecycle operation is accepted any more (owner precedence
             // rule 2026-09-04). The status answer carries the truth.
@@ -808,7 +865,8 @@ inline void handle_client(SOCKET client) {
                     type == "admin_open" || type == "assignment_open" || type == "capability_enable" ||
                     type == "qa_accept" ||
                     type == "qa_verify_url" || type == "setup_takeover" ||
-                    type == "uninstall" || type == "uninstall_local")) {
+                    type == "uninstall" || type == "uninstall_local" ||
+                    type == "uninstall_challenge")) {
             // SELF-UPDATE DRAIN: this process exits within moments so its
             // binary can be swapped; nothing new may start in it. The
             // freshly swapped client accepts the retry seconds later.
@@ -1030,6 +1088,17 @@ inline void handle_client(SOCKET client) {
             // and the token still has to survive service redemption.
             if (g_callbacks.on_qa_accept) g_callbacks.on_qa_accept(token);
             if (!reply(0x1, "{\"type\":\"accepted\"}")) return;
+        } else if (type == "uninstall_challenge" && is_page) {
+            // A fresh single-use challenge of THIS process (allowed-origin
+            // pages only; the origin was checked at the handshake). Nothing
+            // wired (Setup) or none available = the ordinary error.
+            const std::string issued = g_callbacks.uninstall_challenge
+                ? g_callbacks.uninstall_challenge() : std::string();
+            if (issued.empty()) {
+                if (!reply(0x1, "{\"type\":\"error\"}")) return;
+            } else if (!reply(0x1, "{\"type\":\"uninstall_challenge\",\"challenge\":\"" + issued + "\"}")) {
+                return;
+            }
         } else if (type == "uninstall" && is_page) {
             if (g_uninstalling.load()) {
                 // Already removing (a second tab, a double-send): JOIN the
@@ -1038,17 +1107,19 @@ inline void handle_client(SOCKET client) {
                 if (!reply(0x1, "{\"type\":\"uninstall_started\"}")) return;
                 continue;
             }
-            // Only the hybrid signature is read; the legacy "signature" is
-            // for older Clients (a frame with only that is refused below).
-            std::string nonce, timestamp, hybrid_signature;
-            (void)js::find_string_in(payload, 0, payload.size(), "nonce", nonce);
+            // The challenge-bound hybrid authorization only (a frame without
+            // a challenge, the older .h1 or legacy form, is refused below).
+            // The choice is parsed ONCE: the value the signature must cover
+            // is the value the uninstall uses (the page always sends it; the
+            // site's default is false, which PRESERVES user-owned data).
+            std::string challenge, timestamp, hybrid_signature;
+            (void)js::find_string_in(payload, 0, payload.size(), "challenge", challenge);
             (void)js::find_string_in(payload, 0, payload.size(), "timestamp", timestamp);
             (void)js::find_string_in(payload, 0, payload.size(), "hybrid_signature", hybrid_signature);
-            if (uninstall_authorization_valid(nonce, timestamp, hybrid_signature)) {
-                // The explicit destructive option. Absent or false = the
-                // default uninstall, which PRESERVES user-owned local data.
-                const bool delete_data =
-                    payload.find("\"delete_data\":true") != std::string::npos;
+            const int choice = parse_uninstall_delete_data(payload);
+            if (uninstall_authorization_valid(challenge, choice, timestamp, hybrid_signature) &&
+                (choice == 0 || choice == 1)) {
+                const bool delete_data = (choice == 1);
                 if (!reply(0x1, "{\"type\":\"uninstall_started\"}")) return;
                 log::client(std::string("bridge: verified uninstall authorization accepted") +
                             (delete_data ? " (delete local data)" : " (keep local data)"));

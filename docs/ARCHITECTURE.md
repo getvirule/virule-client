@@ -227,13 +227,14 @@ in both components).
 
 | From | Message | Effect |
 |---|---|---|
-| page | `{"type":"status"}` | version, protocol feature list (`capabilities`: `qa`, `admin`, `uninstall`, and `uninstall_h1`, this Client requires the hybrid uninstall authorization, see "Uninstall" under trust), connected-page count, the Admin status block, and `enabled` `{"dev_tools":bool,"evaluator":bool}`, the installed capabilities (v0.9.9, see "Installed capabilities") |
+| page | `{"type":"status"}` | version, protocol feature list (`capabilities`: `qa`, `admin`, `uninstall`, and `uninstall_c1`, this Client requires the challenge-bound hybrid uninstall authorization, see "Uninstall" under trust; 0.9.37 and 0.9.38 listed `uninstall_h1`), connected-page count, the Admin status block, and `enabled` `{"dev_tools":bool,"evaluator":bool}`, the installed capabilities (v0.9.9, see "Installed capabilities") |
 | page | `{"type":"qa_accept","token":"<invite token>"}` | asynchronous QA redemption (below) |
 | page/local | `{"type":"admin_install","shortcut":true\|false,"capability":"dev_tools"\|"evaluator"}` | the verified staged Admin install/update (below). From a PAGE the entry point's `capability` (absent or unrecognized = `dev_tools`) is RECORDED as the request is accepted, before the pipeline runs (v0.9.9). A LOCAL sender is the Admin's own Settings Update through its host: shortcut always false, and it records no capability |
 | page/local | `{"type":"capability_enable","capability":"dev_tools"\|"evaluator"}` | adds one installed capability to an existing installation, never removing another and never reinstalling (v0.9.9); answers `{"type":"capability_enabled","capability","enabled":{"dev_tools","evaluator"}}`, an unknown or missing capability answers `error`; refused while uninstalling and during the self-update drain; a change pushes `status` to pages at once |
 | page | `{"type":"admin_open"}` | launch the managed Admin installation, and nothing else. A Desktop session already up or starting (a managed virule.exe, or a visible managed window) is focused, never launched twice; a WINDOWLESS managed process alone (the headless `--resume-delivery` host, which takes no singleton) is no session, so the Desktop is launched beside it and the delivery continues (0.9.38, `admin_install::desktop_session_present`) |
 | page | `{"type":"surface_ack"}` | the page states its next feedback view is rendered and active (the Setup takeover's browser acknowledgement) |
-| page | `{"type":"uninstall","nonce","timestamp","signature","hybrid_signature","delete_data"}` | VIRULE uninstall after verification of `hybrid_signature` ONLY (the legacy `signature` is for older Clients and is ignored; a frame without the hybrid field answers `error`); `delete_data` (default false) is the explicit destructive option. The one page frame allowed over 4 KB, up to 5120 bytes |
+| page | `{"type":"uninstall_challenge"}` | a fresh single-use challenge of this process, `{"type":"uninstall_challenge","challenge":"<64 hex>"}` (0.9.39); `error` while an uninstall or a self-update drain runs, or when nothing is wired (Setup) |
+| page | `{"type":"uninstall","challenge","timestamp","hybrid_signature","delete_data"}` | VIRULE uninstall after verification of the challenge-bound hybrid authorization (see "Uninstall" under trust): the challenge consumed at first presentation; `delete_data` exactly once, `true` or `false`, and that value both verified and acted on (the page sends false unless the person chose to delete local data); any frame without a challenge (the older `.h1` and legacy forms) answers `error`. The one page frame allowed over 4 KB, up to 5120 bytes |
 | local | `{"type":"qa_verify_url","token"}` | a second instance forwarding a `virule://` launch |
 | local | `{"type":"wake"}` / `{"type":"shutdown"}` | keep-alive no-op / clean exit (Setup replacing the exe; since 0.9.12 an event wakes the serve loop so draining starts at once, not at its next 1 s poll, narrowing the race with Setup's fixed 2 s wait before it replaces the exe) |
 | local | `{"type":"admin_update_check"}` | answers `admin_update_status` (installed/approved versions + `update`); refreshes the cached manifest check when stale; a caller declaring `{"context":"launch"}` gets the launch-retry hold semantics below. `update` is THE ONE DESKTOP UPDATE RULE (`client/admin_version.hpp` `update_wanted`, 0.9.32): a genuine SemVer upgrade, or the installed version is EXACTLY one the manifest's `withdrawn` list names (an operator rollback, below) |
@@ -309,24 +310,40 @@ Local control connections are never counted.
   (`launch_policy::kViruleEmbargoPublicKeyHex`) before anything is
   written. A malformed `virule://` URL or token is rejected with no
   action; query-string data is never trusted.
-- **Uninstall** requires a fresh signed authorization from the VIRULE
-  service (`POST virule.app/client/uninstall-auth` fetched same-origin by
-  the page), HYBRID since the post-quantum migration (VIRULE
-  `docs/specs/post-quantum-cryptography.md` section 9): message
-  `virule-client-uninstall.h1|<kid>|<nonce>|<timestamp>`, the `vh1.` token
-  in `hybrid_signature`, verified under this build's `client` hybrid key
-  (ML-DSA-65 and Ed25519, both required; `client/uninstall_authorization.hpp`),
-  timestamp within 600 s, nonce single-use per process lifetime. The
-  service still answers, and the page still forwards, the legacy Ed25519
-  `signature` over `virule-client-uninstall.v1|<nonce>|<timestamp>` for
-  OLDER Clients; this Client never consults it, so a legacy-only frame
-  answers `error`. The status `capabilities` list carries `uninstall_h1`,
-  and the page sends the hybrid field only to a Client that lists it (an
-  older Client drops any page frame over 4 KB). The check lives outside
-  `bridge.hpp` (which Setup also compiles, without OpenSSL) and is wired in
-  as `Callbacks::uninstall_authorized`; unwired, every page uninstall is
-  refused. Reaching localhost is never by itself authority to remove
-  software. Tests: `tests\bridge_uninstall\run_tests.bat`.
+- **Uninstall** (website) requires an authorization bound to a challenge
+  of THIS Client process and to the person's keep-or-delete choice (0.9.39,
+  owner request 2026-12-08; VIRULE `docs/specs/post-quantum-cryptography.md`
+  section 9, "THE CHALLENGE-BOUND FORM"):
+  1. the page sends `{"type":"uninstall_challenge"}` (allowed-origin pages
+     only); the Client answers 32 CSPRNG bytes as 64 lowercase hex, kept only
+     in this process's memory, valid 120 s on the monotonic clock, at most 8
+     outstanding; refused while an uninstall or a self-update drain runs;
+  2. the page POSTs `{challenge, delete_data}` to `virule.app/client/uninstall-auth`
+     (same-origin), which signs
+     `virule-client-uninstall.h2|<kid>|<challenge>|<keep|delete>|<timestamp>`
+     under the `client` hybrid key (ML-DSA-65 and Ed25519, both required);
+  3. the frame `{"type":"uninstall","challenge","timestamp","hybrid_signature","delete_data"}`
+     consumes its challenge at the first presentation, whatever the outcome;
+     `delete_data` must occur exactly once as `true` or `false`, and that one
+     parsed value is both verified and acted on; the timestamp must be
+     within 600 s (`client/uninstall_authorization.hpp`).
+  So an authorization works once, on this process, for this choice: never
+  after a restart or reinstallation, on another machine, or twice. Frames
+  without a challenge (the older `.h1` and legacy forms) answer `error`: no
+  downgrade. The status `capabilities` list carries `uninstall_c1` (it
+  replaced `uninstall_h1`, which the 0.9.37 and 0.9.38 Clients list and the
+  page still serves them). The service signature is not consent: consent is
+  the person's own action on the allowed-origin page; the origin policy is
+  the boundary (a local process could fake an Origin but already holds the
+  user's rights, and the native Apps & Features uninstall, `uninstall_local`,
+  is its own path, unchanged). The check and the challenge store live
+  outside `bridge.hpp` (which Setup also compiles, without OpenSSL) and are
+  wired in as `Callbacks::uninstall_challenge` and
+  `Callbacks::uninstall_authorized`; unwired (Setup), both are refused.
+  RESIDUAL for OLDER Clients until they update: the unbound `.h1` and `.v1`
+  forms are replayable to a new Client process within 600 s and leave
+  `delete_data` unsigned; delivering any frame still needs an allowed-origin
+  page connection. Tests: `tests\bridge_uninstall\run_tests.bat`.
 - Only PUBLIC verification material is embedded. No server private key
   exists outside the Worker.
 
@@ -640,11 +657,15 @@ DPAPI and its failure rules, the hybrid proof and the rollover verified with
 OpenSSL, the ML-DSA DPoP device key and proof verified with OpenSSL, the
 EdDSA proof unchanged), `eval_hybrid` (the hybrid chain beside the unchanged
 legacy one, and its one-day back-off), `developer_custody` (the hybrid
-custody), `bridge_uninstall` (the hybrid uninstall authorization accepted
-once, legacy-only, tampered, mixed, wrong-purpose, unknown-kid, stale and
-replayed refused; the real bridge handler on an EPHEMERAL loopback port: the
-4096-byte page bound kept for every frame but a text `uninstall` frame up to
-5120 bytes, the `uninstall_h1` capability; production and staging builds).
+custody), `bridge_uninstall` (the challenge-bound hybrid uninstall
+authorization accepted once for a live challenge; refused: the other or a
+duplicated choice, unknown, foreign (restart, another machine), consumed,
+expired and concurrently presented challenges, the older `.h1` and legacy
+forms, tampered, mixed, wrong-purpose, unknown-kid and stale tokens; the real
+bridge handler on an EPHEMERAL loopback port: challenges for pages only, a
+keep authorization never deletes, the 4096-byte page bound kept for every
+frame but a text `uninstall` frame up to 5120 bytes, the `uninstall_c1`
+capability; production and staging builds).
 The manifest-serving harnesses in `tools\` (`rollback_pullback_test`,
 `client_requirement_test`, `p2_recovery_test`, `self_update_test`,
 `residency_test`) run the PQC test flavor by default; each takes over the
