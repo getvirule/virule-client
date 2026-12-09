@@ -9,16 +9,33 @@
 // itself does not run.
 //
 // Inside this process the one stand-in is how the service is reached:
-// every call goes to a loopback proxy the driver runs, which signs it as the
-// installation's account (DPoP, exactly what the Client's account calls
-// carry) and forwards it to LIVE STAGING. The job record's processing, the
-// ranged download, the verification, the extraction, the ticket and the
-// credential, the launch, the running set, the change counter and the
-// evidence package are the Client's own code. The drivers name their own
-// stand-ins (they write the install job as the Admin host does, and switch
-// the signed-in account through the `account` command).
+// every call goes to a loopback proxy the driver runs, which adds the
+// installation's account authorization (DPoP, exactly what the Client's
+// account calls carry; NOTHING ELSE: it adds no machine proof) and forwards
+// it to LIVE STAGING. The job record's processing, the ranged download, the
+// verification, the extraction, the ticket and the credential, the launch,
+// the running set, the change counter and the evidence package are the
+// Client's own code.
 //
-//   launcher_harness.exe serve <virule root> <proxy port> <account email>
+// THE MACHINE PROOFS ARE THIS COMPUTER'S (2026-12-09; owner brief 2026-11-02
+// section 10, post-quantum spec I-4 and W1): ProxyService does what main.cpp
+// AccountTransferService does, with the Client's own modules over the
+// sandbox's dev_machine.cred: the evaluator binding signed
+// (shared/machine_proof.hpp bind_message), the hybrid binding with its
+// ML-DSA-65 sidecar (shared/machine_pq.hpp sign_with_proof: the sidecar is
+// created by the Client's code, never by the driver), the request proof on
+// every proven route (role_of), a `machine_not_bound` answer bound once and
+// asked once more, and VIRULE's hybrid `eval` documents verified under this
+// staging build's own table (shared/hybrid_table.hpp). The one input main.cpp
+// takes from its account session (account.hpp machine_proof_context) is
+// supplied here: the API host on the command line, the device id read from
+// the service (GET /v1/account/me through the proxy, i.e. the device the
+// proxy's DPoP authorization belongs to), read again after `account`.
+// The drivers name their own stand-ins (they write the install job as the
+// Admin host does, and switch the signed-in account through the `account`
+// command).
+//
+//   launcher_harness.exe serve <virule root> <proxy port> <account email> <api host>
 //
 // Commands (one per line; one `REPLY {...}` line each):
 //   launch <assignment> [<required revision>]   game_launch
@@ -35,6 +52,10 @@
 //                                               generation, forced pass, the evidence wake)
 //   recover <assignment>                        the session recovery's check, now (its verdict)
 //   inbox                                       one developer inbox pass (evaluation_inbox.hpp)
+//   call <METHOD> <path>                        one ProxyService call with body "{}" (the machine
+//                                               proofs' own check: {"status":n,"body":...})
+//   hybridbind <role>                           the hybrid binding body this computer makes now
+//                                               and its ML-DSA fingerprint (the proofs' own check)
 //   quit
 // Unsolicited: `CHANGE <n>` whenever the change counter moves.
 //
@@ -59,7 +80,11 @@
 #include "client/launcher.hpp"
 #include "client/transfers.hpp"
 #include "shared/evidence_queue.hpp"
+#include "shared/hybrid_table.hpp"
 #include "shared/machine_identity.hpp"
+#include "shared/machine_pq.hpp"
+#include "shared/machine_proof.hpp"
+#include "virule/core/pqc/hybrid_keys.hpp"
 
 #include <shlobj.h>
 #pragma comment(lib, "shell32.lib")
@@ -76,8 +101,10 @@ namespace ee = virule::core::evaluation_evidence;
 namespace fs = std::filesystem;
 
 static unsigned short g_port = 0;
+static std::string g_api_host;            // the API host the proofs name (main.cpp: api_endpoint().host)
 static std::mutex g_email_m;
 static std::string g_email;               // "" = signed out
+static std::string g_device;              // the signed-in account's device id, read from the service ("" = not yet)
 static std::mutex g_out;
 
 static std::string email_now() { std::lock_guard<std::mutex> l(g_email_m); return g_email; }
@@ -104,11 +131,99 @@ static tr::Reply proxy_call(const char* method, const std::string& path, const s
     return r;
 }
 
+// main.cpp account::machine_proof_context: the API host and this
+// installation's device id ("" / false while signed out or not yet known).
+// The device is the one the proxy's DPoP authorization belongs to, read from
+// the service once per signed-in account.
+static bool proof_context(std::string& host_out, std::string& device_out) {
+    if (email_now().empty() || g_api_host.empty()) return false;
+    {
+        std::lock_guard<std::mutex> l(g_email_m);
+        if (!g_device.empty()) { host_out = g_api_host; device_out = g_device; return true; }
+    }
+    const tr::Reply r = proxy_call("GET", "/v1/account/me", "", "", {});
+    std::string device;
+    if (r.status != 200 || !ee::json::get_string(r.body, "device_id", device) || device.empty()) return false;
+    std::lock_guard<std::mutex> l(g_email_m);
+    g_device = device;
+    host_out = g_api_host;
+    device_out = device;
+    return true;
+}
+
+// main.cpp AccountTransferService, its machine-proof half, line for line
+// over the same modules; only the transport (the proxy) differs.
 struct ProxyService final : tr::Service {
     bool signed_in(std::string& email_out) override { email_out = email_now(); return !email_out.empty(); }
     tr::Reply call(const char* method, const std::string& path, const std::string& body,
                    const std::string& content_type, const std::vector<tr::Header>& headers) override {
-        return proxy_call(method, path, body, content_type, headers);
+        namespace mp = vclient::machine_proof;
+        const std::string role = mp::role_of(method, path);
+        tr::Reply r = send(method, path, body, content_type, headers, role);
+        const std::string bind_role = mp::rebind_role(method, path);
+        if (!bind_role.empty() && mp::not_bound(r.status, r.body)) {
+            if (bind_machine(bind_role)) r = send(method, path, body, content_type, headers, role);
+            else emit("LOG machine proof: this computer's identity could not be proved for " + bind_role);
+        }
+        return r;
+    }
+    std::string machine_bind_body(const std::string& role) override {
+        namespace mp = vclient::machine_proof;
+        std::string host, device;
+        const std::string key = vclient::machine_identity::public_key_hex();
+        if (key.size() != 64 || !proof_context(host, device)) return "";
+        const std::string ts = tr::utc_now();
+        const std::string sig = vclient::machine_identity::sign_hex(mp::bind_message(role, host, device, key, ts));
+        return sig.size() == 128 ? mp::bind_body(key, ts, sig) : std::string();
+    }
+    std::string machine_bind_body_hybrid(const std::string& role) override {
+        namespace mp = vclient::machine_proof;
+        std::string host, device;
+        if (!proof_context(host, device)) return "";
+        const std::string ts = tr::utc_now();
+        vclient::machine_pq::Signed s;
+        const auto st = vclient::machine_pq::sign_with_proof(
+            [&](const std::string& key) { return mp::bind_message(role, host, device, key, ts); }, s);
+        if (st != vclient::machine_pq::Status::Ok || s.legacy_signature.size() != 128) return "";
+        std::string body = mp::bind_body(s.public_key_hex, ts, s.legacy_signature);
+        body.pop_back();
+        return body + "," + s.hybrid_member + "}";
+    }
+    std::string machine_fingerprint() override {
+        std::string fpr;
+        return vclient::machine_pq::ensure_sidecar(&fpr) == vclient::machine_pq::Status::Ok ? fpr : std::string();
+    }
+    bool eval_h1_valid(const std::string& message, const std::string& token) override {
+        namespace pqc = virule::core::pqc;
+        return vclient::hybrid_table::verify(pqc::Purpose::Eval, message, token) == pqc::HybridResult::Valid;
+    }
+    bool bind_machine(const std::string& role) {
+        const std::string body = machine_bind_body(role);
+        if (body.empty()) return false;
+        const tr::Reply r = send("POST", vclient::machine_proof::bind_route(role), body, "application/json", {}, "");
+        return r.status == 200 || r.status == 201;
+    }
+    // A PROVEN ROUTE IS NEVER SENT WITHOUT ITS PROOF (main.cpp send): no
+    // proof here is "no answer" (status 0), which every driver retries.
+    tr::Reply send(const char* method, const std::string& path, const std::string& body,
+                   const std::string& content_type, const std::vector<tr::Header>& headers, const std::string& role) {
+        namespace mp = vclient::machine_proof;
+        if (role.empty()) return proxy_call(method, path, body, content_type, headers);
+        std::string host, device, ts, sig;
+        const std::string key = vclient::machine_identity::public_key_hex();
+        if (key.size() == 64 && proof_context(host, device)) {
+            ts = tr::utc_now();
+            sig = vclient::machine_identity::sign_hex(mp::request_message(host, device, role, method, path, tr::sha256_hex(body), ts));
+        }
+        if (sig.size() != 128) {
+            emit("LOG machine proof: " + std::string(method) + " " + path + " waits (no proof of this computer yet)");
+            return tr::Reply{};
+        }
+        std::vector<tr::Header> h = headers;
+        h.push_back({ "x-virule-machine-key", key });
+        h.push_back({ "x-virule-machine-timestamp", ts });
+        h.push_back({ "x-virule-machine-signature", sig });
+        return proxy_call(method, path, body, content_type, h);
     }
     bool get_range_to_file(const std::string& path, std::uint64_t from, std::uint64_t to, FILE* out,
                            std::uint64_t& bytes_out, unsigned long& status_out,
@@ -149,9 +264,13 @@ static bool refresh_progress(const fs::path& root, const std::string& assignment
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5 || std::wstring(argv[1]) != L"serve") {
-        std::fprintf(stderr, "usage: launcher_harness serve <root> <port> <email>\n");
+    if (argc < 6 || std::wstring(argv[1]) != L"serve") {
+        std::fprintf(stderr, "usage: launcher_harness serve <root> <port> <email> <api host>\n");
         return 2;
+    }
+    {
+        const std::wstring w = argv[5];
+        g_api_host.assign(w.begin(), w.end());
     }
     const fs::path root = argv[2];
     g_port = static_cast<unsigned short>(_wtoi(argv[3]));
@@ -224,12 +343,14 @@ int wmain(int argc, wchar_t** argv) {
         }
     }).detach();
 
+    // main.cpp: the evidence delivery's calls are the transfer service's
+    // (g_transfer_service.call), so its proven routes carry their proof.
     evq::ServiceTransport transport(
         [](const char* m, const std::string& p, const std::string& b, const std::string& ct,
            const std::vector<std::pair<std::string, std::string>>& h) {
             std::vector<tr::Header> hh;
             for (const auto& x : h) hh.push_back({ x.first, x.second });
-            const tr::Reply r = proxy_call(m, p, b, ct, hh);
+            const tr::Reply r = service.call(m, p, b, ct, hh);
             return evq::ServiceReply{ r.status, r.body };
         },
         [] { return !email_now().empty(); });
@@ -295,6 +416,7 @@ int wmain(int argc, wchar_t** argv) {
             {
                 std::lock_guard<std::mutex> l(g_email_m);
                 g_email = a == "-" ? std::string() : a;
+                g_device.clear();   // another account signs with its own device id
             }
             // main.cpp g_on_account_changed.
             vclient::evidence_owner::note_account_changed();
@@ -312,6 +434,12 @@ int wmain(int argc, wchar_t** argv) {
             emit(std::string("REPLY {\"ok\":") + (r.ok ? "true" : "false") + ",\"fetched_files\":" +
                  std::to_string(r.fetched_files) + ",\"completed_packages\":" + std::to_string(r.completed_packages) +
                  ",\"error\":" + ee::json::quote(r.error) + "}");
+        } else if (cmd == "call") {
+            const tr::Reply r = service.call(a.c_str(), b, "{}", "application/json", {});
+            emit("REPLY {\"status\":" + std::to_string(r.status) + ",\"body\":" + ee::json::quote(r.body) + "}");
+        } else if (cmd == "hybridbind") {
+            const std::string body = service.machine_bind_body_hybrid(a);
+            emit("REPLY {\"body\":" + ee::json::quote(body) + ",\"fingerprint\":" + ee::json::quote(service.machine_fingerprint()) + "}");
         } else if (cmd == "progress") {
             emit(std::string("REPLY {\"ok\":") + (refresh_progress(root, a) ? "true" : "false") + "}");
         } else {
