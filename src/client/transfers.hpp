@@ -2121,7 +2121,14 @@ inline PassResult run_pass(const DriverConfig& cfg, std::map<std::string, std::i
             // The Admin host's stage (`scanning_package` only as a legacy state
             // a host resumes as packaging). Stalled: start the host headless,
             // rarely. `verifying` is this Client's own (run_upload).
-            if (ed::process_alive(j.owner_pid)) continue;
+            if (ed::process_alive(j.owner_pid)) {
+                // Look again later even if nothing wakes the driver (audit 2026-12-09, defense in depth): a
+                // host that dies mid-stage writes and signals nothing, so without a due time this stalled job
+                // (a precheck that may hold a detection included) would wait for an unrelated wake.
+                const std::int64_t due = t + kResumeEverySeconds;
+                pr.next_due_utc = pr.next_due_utc ? std::min(pr.next_due_utc, due) : due;
+                continue;
+            }
             const auto it = last_resume.find(j.id);
             if (it != last_resume.end() && t - it->second < kResumeEverySeconds) {
                 pr.next_due_utc = pr.next_due_utc ? std::min(pr.next_due_utc, it->second + kResumeEverySeconds) : it->second + kResumeEverySeconds;

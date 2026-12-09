@@ -2365,7 +2365,12 @@ logged, never dropped silently:
   virule.exe starts it; corrected 2026-10-21), at most every five minutes
   per job. A CLOSING Admin starts the same host for the stage it owns
   itself (v2_mvp ADMIN_ARCHITECTURE.md "Closing the Admin while a build
-  runs"), so a stage rarely has to wait for this driver.
+  runs"), so a stage rarely has to wait for this driver. The host wakes the
+  driver whenever it ends a job, a failure included (an antivirus stop
+  is reported at once; v2_mvp `evaluation_delivery.hpp` `failed`), and
+  while the host still owns a stage the driver looks again within five
+  minutes even if nothing wakes it, so a host that died mid-stage is
+  noticed (0.9.40; audit 2026-12-09).
 
 GUARANTEES (`tests	ransfers`, `tools	ransfer_test.mjs`): the record is
 written atomically after every step; a part the service holds is never
