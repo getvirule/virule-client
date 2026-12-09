@@ -17,7 +17,8 @@
 //                      action records it (owner rule 2026-10-20, the
 //                      explicit-enrollment-only law): the bridge's
 //                      capability_enable dev_tools (the homepage's Get VIRULE
-//                      Dev Tools on an installation without them, or the
+//                      Dev Tools, whether or not the installation already
+//                      records them, or the
 //                      Admin's Settings > Install Dev Tools), a page's
 //                      admin_install carrying "enroll_developer":true (the
 //                      homepage's Get VIRULE Dev Tools resumed through the

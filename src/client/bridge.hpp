@@ -1021,9 +1021,10 @@ inline void handle_client(SOCKET client) {
             // never reinstall. Page or local alike: the record is local
             // presentation only and authorizes nothing at the service.
             // capability_enable dev_tools is ONLY ever the person's explicit
-            // Install Dev Tools (the homepage's Get VIRULE Dev Tools on an
-            // installation without them, or the Admin's Settings > Install
-            // Dev Tools), so it also records the enrollment intent.
+            // Install Dev Tools (the homepage's Get VIRULE Dev Tools, also on
+            // an installation that already records them, or the Admin's
+            // Settings > Install Dev Tools), so it also records the
+            // enrollment intent.
             std::string capability;
             (void)js::find_string_in(payload, 0, payload.size(), "capability",
                                      capability);
