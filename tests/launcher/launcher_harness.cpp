@@ -313,7 +313,20 @@ int wmain(int argc, wchar_t** argv) {
 
     la::Config lc;
     lc.root = root;
-    lc.on_stopped = [](const std::string& a) { (void)recovery.check(a); };
+    // As main.cpp wires the launcher (audit 2026-12-09): the verification the
+    // launcher asks for, and after the game's last process exits the session
+    // recovery AND the verification of what the session wrote, each waking the
+    // transfer driver, so the next Play is not refused `not_scanned` forever.
+    static HANDLE s_wake = wake;
+    lc.request_verification = [](const std::string& a) {
+        tr::request_verification(a);
+        SetEvent(s_wake);
+    };
+    lc.on_stopped = [](const std::string& a) {
+        (void)recovery.check(a);
+        tr::request_verification(a);
+        SetEvent(s_wake);
+    };
     lc.on_change = on_change;
     lc.refresh_progress = [root](const std::string& a) { return refresh_progress(root, a); };
     lc.log = [](const std::string& t) { emit("LOG " + t); };
