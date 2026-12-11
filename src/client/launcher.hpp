@@ -115,6 +115,10 @@ inline constexpr const char* kVerifying = "Verifying game files. Try again in a 
 // The service could not be asked before Play (the approved connection
 // sentence, as transfers.hpp states it).
 inline constexpr const char* kOffline = "Couldn't reach our servers right now.";
+// Signed out with an evaluator credential held (A2, owner brief 2026-12-11;
+// client/launch_reproof.hpp): the Desktop's existing signed-out sentence
+// (v2_mvp admin_ui `evaluations.service.signedOut`), no new copy.
+inline constexpr const char* kSignedOut = "Sign in to continue.";
 
 // How often processes this Client did not start are looked for.
 inline constexpr DWORD kDiscoverMs = 5000;
@@ -509,6 +513,9 @@ private:
                 return false;
             } else if (w.status == 0) {
                 code = "offline"; why = kOffline; return false;
+            } else if (w.status == -1 && w.code == "signed_out") {
+                say("launch: refused for " + assignment + ": this installation is signed out");
+                code = "signed_out"; why = kSignedOut; return false;
             } else if (w.status != -1) {
                 // The service refused the launch ticket (the assignment is no
                 // longer active, not this account's): its own sentence.

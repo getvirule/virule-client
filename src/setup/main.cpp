@@ -417,6 +417,15 @@ bool poll_release(bool& answered) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    // DLL SEARCH ORDER, FIRST (owner answer 2026-12-11, "Harden in the
+    // re-cut": Setup loads its system DLLs only from System32, as the Client
+    // does; audit L-24 for the Client). Setup runs from wherever the person
+    // saved it (Downloads), a directory other programs can write. It ships
+    // no DLL and loads none by name; the system DLLs outside KnownDLLs that
+    // it imports are delay-loaded (setup\virule_setup.vcxproj DelayLoadDLLs),
+    // so they are resolved after this call, and only from System32.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     // WINDOWS 10 AND LATER ONLY (owner decision 2026-10-30;
     // shared/os_support.hpp). FIRST, before the command line is read and
     // before anything is downloaded, listened for or written, so no flag and

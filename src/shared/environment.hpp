@@ -69,9 +69,9 @@ inline constexpr const wchar_t* kExpectedSigner = lp::kExpectedSignerW;
 // `helpers\build.ps1 -Environment Staging`. This is a COMPILE-TIME rule on
 // purpose: any web page can present any Origin, so nothing known at run
 // time may widen it. Setup's handoff listener shares this function
-// (setup/handoff_listener.hpp), so the rule reaches Setup's source; the
-// permanent signed Setups (release/setup) keep the older answer until the
-// owner re-cuts them.
+// (setup/handoff_listener.hpp), so the rule reaches Setup; the permanent
+// signed Setups (release/setup, re-cut 2026-11-18 from 476c895, which
+// contains this rule) carry it.
 //
 // The site origins are deliberately NOT repeated here. Never '*', never a
 // wildcard. The two environments' site lists do not overlap, so a production

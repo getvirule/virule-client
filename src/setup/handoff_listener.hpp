@@ -10,10 +10,24 @@
 //
 // CLOSED, VERSIONED, TEMPORARY:
 //   - 127.0.0.1:47613 only, path /handoff, alive only while Setup runs;
+//     bound with SO_EXCLUSIVEADDRUSE, so no other socket of any Windows
+//     user can bind the address while Setup holds it (the bridge's rule,
+//     audit L-24; LA-5, 2026-12-11);
+//   - THIS WINDOWS USER ONLY (LA-5, 2026-12-11): every accepted connection
+//     is mapped to the process on its other end and closed, before a byte
+//     is read, unless that process runs as the same Windows user as Setup
+//     (shared/loopback_peer.hpp, the bridge's audit H-3 check; fail
+//     closed). The website in this user's browser passes; a process of
+//     another Windows user can neither inject an envelope nor read the
+//     hello. A refused page sees a closed socket, i.e. "no Setup", and
+//     takes its existing fallback (the installed client's own bridge).
+//     NOT covered: a foreign process that binds 47613 BEFORE Setup starts
+//     (Setup then has no listener, below); see audit LA-6;
 //   - browser pages ONLY: a connection must present one of the explicit
 //     allowed site origins of this build, plus the development origins in
 //     a staging build only (environment.hpp origin_allowed, audit M-6;
-//     the permanent signed Setups predate that rule). A
+//     the permanent signed Setups, re-cut 2026-11-18 from 476c895, carry
+//     it). A
 //     connection with no Origin is dropped: local processes have no
 //     business handing Setup intent.
 //   - hello {"virule_setup":1,"v":1} so the page knows it reached Setup;
@@ -46,6 +60,7 @@
 #include "shared/installed_capabilities.hpp"
 #include "shared/json_scan.hpp"
 #include "shared/logging.hpp"
+#include "shared/loopback_peer.hpp"
 #include "shared/protocol_reg.hpp"
 
 #if defined(_WIN32)
@@ -214,38 +229,51 @@ inline void handle_connection(SOCKET client) {
     }
 }
 
-inline DWORD WINAPI connection_thread_main(LPVOID p) {
-    const SOCKET s = (SOCKET)(ULONG_PTR)p;
-    handle_connection(s);
-    shutdown(s, SD_BOTH);
+// One accepted connection: THIS WINDOWS USER ONLY, before a byte is read
+// (header). Fail closed: a peer whose owner cannot be read is refused.
+inline void serve_connection(SOCKET s) {
+    const loopback_peer::Result peer = loopback_peer::check_peer(s);
+    if (peer.verdict == loopback_peer::Verdict::same_user) {
+        handle_connection(s);
+        shutdown(s, SD_BOTH);
+    } else {
+        log::setup(std::string("handoff: connection refused (") + peer.why +
+                   ", pid " + std::to_string(peer.pid) + ")");
+    }
     closesocket(s);
+}
+
+inline DWORD WINAPI connection_thread_main(LPVOID p) {
+    serve_connection((SOCKET)(ULONG_PTR)p);
     return 0;
 }
 
-inline DWORD WINAPI listener_thread_main(LPVOID) {
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+// Bind and listen on 127.0.0.1:`port` with SO_EXCLUSIVEADDRUSE. Setup
+// passes kPort and nothing else; a test passes 0 (an ephemeral port).
+inline SOCKET open_listener(unsigned short port) {
     const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener == INVALID_SOCKET) return 0;
+    if (listener == INVALID_SOCKET) return INVALID_SOCKET;
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               (const char*)&exclusive, sizeof(exclusive));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(kPort);
+    addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // loopback ONLY
     if (bind(listener, (const sockaddr*)&addr, sizeof(addr)) != 0 ||
         listen(listener, 4) != 0) {
-        // Taken (an earlier Setup instance, a squatter): the page falls
-        // back to reaching the installed client's own bridge directly, so
-        // this is a logged degradation, never a failure.
         closesocket(listener);
-        log::setup("handoff: port 47613 unavailable; no handoff listener");
-        return 0;
+        return INVALID_SOCKET;
     }
-    g_listener.store(listener);
-    log::setup("handoff: listening on 127.0.0.1:47613 /handoff");
+    return listener;
+}
+
+// The accept loop over a bound listener, until stop().
+inline void accept_loop(SOCKET listener) {
     for (;;) {
         const SOCKET client = accept(listener, nullptr, nullptr);
         if (client == INVALID_SOCKET) {
-            if (g_listener.load() == INVALID_SOCKET) return 0; // stopped
+            if (g_listener.load() == INVALID_SOCKET) return; // stopped
             Sleep(100);
             continue;
         }
@@ -253,6 +281,23 @@ inline DWORD WINAPI listener_thread_main(LPVOID) {
                                 (LPVOID)(ULONG_PTR)client, 0, nullptr);
         if (h) CloseHandle(h); else closesocket(client);
     }
+}
+
+inline DWORD WINAPI listener_thread_main(LPVOID) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    const SOCKET listener = open_listener(kPort);
+    if (listener == INVALID_SOCKET) {
+        // Taken (an earlier Setup instance, a squatter): the page falls
+        // back to reaching the installed client's own bridge directly, so
+        // this is a logged degradation, never a failure.
+        log::setup("handoff: port 47613 unavailable; no handoff listener");
+        return 0;
+    }
+    g_listener.store(listener);
+    log::setup("handoff: listening on 127.0.0.1:47613 /handoff");
+    accept_loop(listener);
+    return 0;
 }
 
 inline void start() {

@@ -5,7 +5,7 @@
 // (src/service/main.cpp); the shared contract and timings are
 // shared/residency.hpp.
 //
-// Decision order on every wake: uninstall (stand down for good) -> a service
+// Decision order on every wake: uninstall (stand down) -> a service
 // is running (wait on its process handle) -> maintenance is held (wait for
 // it) -> an unexpected exit (restore delay from the backoff ladder) -> the
 // executable is missing (ask the update check to repair it, then wait) ->
@@ -15,6 +15,11 @@
 // purpose only on the stop event, which is set only under the maintenance
 // lock (a replacement) or with the uninstall latch already written, and both
 // are seen here first.
+//
+// AN ABANDONED UNINSTALL (owner brief 2026-12-11, audit D4): the stand-down
+// ends the thread, and an uninstall that aborts with nothing removed clears
+// the latch and calls resume(), which runs the watch again. There is never
+// more than one watch thread (g_running, below).
 
 #include <atomic>
 #include <string>
@@ -40,6 +45,12 @@ constexpr unsigned long long kRepairFreshMs = 30ull * 60ull * 1000ull;
 inline HANDLE g_core_wake = nullptr; // auto reset: the service is resident
 inline HANDLE g_kick = nullptr;      // in-process: re-evaluate now
 inline std::wstring g_seams;         // forwarded to the started service
+// True while a watch thread owns the loop. A thread that stands down drops
+// it, then re-checks the stand-down condition: if the uninstall was
+// abandoned in that instant and nobody else claimed the loop, it takes the
+// loop back instead of leaving. resume() starts a thread only when it wins
+// the flag, so there is never a second thread.
+inline std::atomic<bool> g_running{ false };
 
 inline void kick() {
     if (g_kick) SetEvent(g_kick);
@@ -89,10 +100,18 @@ inline DWORD WINAPI watch_thread(LPVOID) {
     bool said_missing = false;
     bool said_maintenance = false;
 
+    auto standing_down = [] {
+        return bridge::g_uninstalling.load() || lifecycle::uninstall_intent_active();
+    };
     for (;;) {
-        if (bridge::g_uninstalling.load() || lifecycle::uninstall_intent_active()) {
-            log::client("service watch: uninstall in progress; standing down");
-            return 0;
+        if (standing_down()) {
+            g_running.store(false);
+            if (standing_down() || g_running.exchange(true)) {
+                log::client("service watch: uninstall in progress; standing down");
+                return 0;
+            }
+            // Abandoned in that instant and nobody else took the loop.
+            continue;
         }
 
         if (rs::mutex_exists(rs::kServiceSingleton)) {
@@ -214,8 +233,28 @@ inline void start(const std::wstring& seams) {
         log::client("service watch: could not create its events; residency watch disabled");
         return;
     }
+    g_running.store(true);
     if (HANDLE t = CreateThread(nullptr, 0, watch_thread, nullptr, 0, nullptr)) {
         CloseHandle(t);
+    } else {
+        g_running.store(false);
+    }
+}
+
+// After an abandoned uninstall (client/uninstall_abort.hpp; the latch is
+// already clear): run the watch again, or wake the one still running. A
+// watch that was never started (not a managed install) stays unstarted.
+inline void resume() {
+    if (!g_core_wake || !g_kick) return;
+    if (g_running.exchange(true)) {
+        kick();
+        return;
+    }
+    log::client("service watch: uninstall abandoned; watching VIRULE Service again");
+    if (HANDLE t = CreateThread(nullptr, 0, watch_thread, nullptr, 0, nullptr)) {
+        CloseHandle(t);
+    } else {
+        g_running.store(false);
     }
 }
 

@@ -476,8 +476,13 @@ inline void schedule_self_delete() {
 // to %TEMP%, launch the copy, and let the caller exit promptly. Returns
 // false when the helper could not be started (nothing was removed yet).
 // The helper owns the visible removal surface from the moment the parent
-// exits (main.cpp run_finish_uninstall).
-inline bool spawn_uninstall_helper(bool delete_data) {
+// exits (main.cpp run_finish_uninstall). `latch_owner` (audit D4,
+// 2026-12-11): the id of the attempt that wrote the intent latch, so a
+// helper that removes nothing and is dismissed may abandon that attempt
+// (client/uninstall_abort.hpp); empty, the helper keeps the latch, as
+// before.
+inline bool spawn_uninstall_helper(bool delete_data,
+                                   const std::wstring& latch_owner = std::wstring()) {
     wchar_t self[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return false;
     wchar_t temp_dir[MAX_PATH] = {};
@@ -489,6 +494,7 @@ inline bool spawn_uninstall_helper(bool delete_data) {
     std::wstring cmd = L"\"" + helper + L"\" --finish-uninstall " +
         std::to_wstring(GetCurrentProcessId());
     if (delete_data) cmd += L" --delete-data";
+    if (!latch_owner.empty()) cmd += L" --latch-owner=" + latch_owner;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};

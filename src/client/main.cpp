@@ -68,6 +68,8 @@
 #include "client/game_art.hpp"
 #include "client/uninstall_dialog.hpp"
 #include "client/uninstall_authorization.hpp"
+#include "client/uninstall_abort.hpp"
+#include "client/launch_reproof.hpp"
 #include "shared/client_state.hpp"
 #include "shared/dev_seams.hpp"
 #include "shared/environment.hpp"
@@ -343,39 +345,93 @@ bool refresh_assignment_progress(const std::string& assignment_id) {
 // THE SERVICE'S CURRENT WORD BEFORE EVERY PLAY (owner brief 2026-10-30,
 // "Finalize Malware Scanning" section 3; client/launcher.hpp): the
 // assignment's launch ticket asked for now, bounded like the progress read
-// above. -1 when no account is signed in here (the wrapper's own online
-// check still decides), 0 when the service was not reached.
+// above, AFTER the evaluator binding is proved again under this sign-in (A2,
+// owner brief 2026-12-11; client/launch_reproof.hpp). -1 when no account is
+// signed in here (the wrapper's own online check still decides), with code
+// "signed_out" when an evaluator credential is held (Play refused with the
+// signed-out sentence), 0 when the service was not reached.
 vclient::launcher::Config::ServiceWord prelaunch_service_check(const std::string& assignment_id) {
     namespace acct = vclient::account;
     namespace ee = virule::core::evaluation_evidence;
+    namespace lr = vclient::launch_reproof;
     vclient::launcher::Config::ServiceWord w;
-    if (!ee::is_hex32(assignment_id) || !acct::signed_in()) { w.status = -1; return w; }
-    const std::string path = "/v1/assignments/" + assignment_id + "/ticket";
-    const acct::Endpoint e = acct::api_endpoint();
-    unsigned long status = 0;
-    std::string body;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        std::wstring h;
-        if (!acct::transfer_headers("GET", path, h, attempt == 1)) { w.status = -1; return w; }
-        // At most 9 s an attempt (two only after a 401): with the folder
-        // walk it stays inside the Admin host's 30 s wait for game_launch
-        // (admin_host.cpp LaunchEvaluationGame), so the host never reports
-        // the Client unreachable while the Client goes on to launch.
-        vclient::http::Timeouts t;
-        t.resolve_ms = 2000;
-        t.connect_ms = 2000;
-        t.send_ms = 2000;
-        t.receive_ms = 3000;
-        status = 0;
-        body.clear();
-        (void)vclient::http::request(L"GET", e.host.c_str(), e.port, e.secure, acct::widen(path), h, "", 64 * 1024, status, body, t);
-        if (status != 401) break;
+    if (!ee::is_hex32(assignment_id)) { w.status = -1; return w; }
+    // ONE BUDGET FOR THE WHOLE WORD (A2 added the re-proofs before the
+    // ticket): 18 s from here, the old ticket-only worst case (two 9 s
+    // attempts), so the folder walk keeps the margin it had inside the Admin
+    // host's 30 s wait for `game_launch` (admin_host.cpp
+    // LaunchEvaluationGame). Each attempt is bounded by what remains (at
+    // most 9 s); a step that cannot start, or no answer, is "no answer"
+    // (Couldn't reach our servers right now.). A session refresh inside
+    // transfer_headers is the one network step this budget does not bound.
+    const ULONGLONG deadline = GetTickCount64() + 18000;
+    const auto remaining = [deadline]() -> ULONGLONG {
+        const ULONGLONG now = GetTickCount64();
+        return now >= deadline ? 0 : deadline - now;
+    };
+    const auto ask = [&remaining](const char* method, const std::string& path, const std::string& body) {
+        lr::Answer a;
+        const acct::Endpoint e = acct::api_endpoint();
+        unsigned long status = 0;
+        std::string answer;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const ULONGLONG left = remaining();
+            if (left < 1500) { status = 0; break; }   // the budget is spent: no answer
+            std::wstring h;
+            if (!acct::transfer_headers(method, path, h, attempt == 1)) { a.status = lr::kNoAuthorization; return a; }
+            if (!body.empty()) h += L"Content-Type: application/json\r\n";
+            // 2 + 2 + 2 + 3 s, scaled down to what the budget leaves.
+            const auto part = [left](ULONGLONG ms) { return (int)(std::min<ULONGLONG>(ms, left * ms / 9000)); };
+            vclient::http::Timeouts t;
+            t.resolve_ms = part(2000);
+            t.connect_ms = part(2000);
+            t.send_ms = part(2000);
+            t.receive_ms = part(3000);
+            status = 0;
+            answer.clear();
+            (void)vclient::http::request(acct::widen(method).c_str(), e.host.c_str(), e.port, e.secure, acct::widen(path), h,
+                                         body, 64 * 1024, status, answer, t);
+            if (status != 401) break;
+        }
+        a.status = static_cast<int>(status);
+        if (status != 200 && status != 201 && status != 0) {
+            a.code = vclient::transfers::detail::body_code(answer);        // {"error":{"code","message"}}
+            a.message = vclient::transfers::detail::body_message(answer);
+        }
+        return a;
+    };
+    const std::filesystem::path root = vclient::paths::virule_data_root();
+    lr::Ops ops;
+    ops.signed_in = [] { return vclient::account::signed_in(); };
+    ops.credential_held = [&root] {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(vclient::transfers::detail::credential_path(root), ec);
+    };
+    ops.hybrid_credential_held = [&root] {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(vclient::transfers::detail::credential_h1_path(root), ec);
+    };
+    const std::string bind = g_transfer_service.machine_bind_body("evaluator");
+    if (!bind.empty()) {
+        ops.prove = [&] { return ask("POST", "/v1/assignments/credential", bind); };
+    } else if (vclient::machine_identity::public_key_hex().size() == 64) {
+        // No device id known for this sign-in yet (its /me did not answer):
+        // asked for now, as AccountTransferService::send does, so the next
+        // Play can prove the binding.
+        acct::confirm_async();
     }
-    w.status = static_cast<int>(status);
-    if (status != 200 && status != 0) {
-        w.code = vclient::transfers::detail::body_code(body);        // {"error":{"code","message"}}
-        w.message = vclient::transfers::detail::body_message(body);
-    }
+    ops.prove_hybrid = [&]() -> lr::Answer {
+        const std::string hb = g_transfer_service.machine_bind_body_hybrid("evaluator");
+        if (hb.empty()) { lr::Answer a; a.status = -1; a.code = "no_hybrid_key"; return a; }
+        return ask("POST", "/v1/assignments/credential", hb);
+    };
+    ops.ticket = [&] { return ask("GET", "/v1/assignments/" + assignment_id + "/ticket", std::string()); };
+    ops.time_left = [&remaining] { return remaining() >= 1500; };
+    ops.log = [](const std::string& t) { vclient::log::client(t); };
+    const lr::Answer a = lr::word(ops);
+    w.status = a.status;
+    w.code = a.code;
+    w.message = a.message;
     return w;
 }
 
@@ -822,6 +878,33 @@ void wait_for_undelivered_evidence() {
     vclient::log::client(std::string("uninstall: evidence wait ended (") + ev::drain_end_name(end) + ")");
 }
 
+// AN ABORTED UNINSTALL LEAVES VIRULE OPERATIONAL (owner brief 2026-12-11,
+// audit D4: "a refused or unsuccessful uninstall must leave VIRULE
+// operational"; client/uninstall_abort.hpp holds the rule and its tests).
+//
+// The serving client's teardown aborted with nothing removed. The latch is
+// cleared (when this attempt wrote it and still owns it) while the bridge
+// still refuses new lifecycle operations, so no second attempt can start
+// from this bridge in between; then the bridge serves again (the 1 s status
+// watcher pushes "uninstalling":false), the residency watch runs again (it
+// had stood down) and the paused drivers are woken.
+void abort_serving_uninstall(bool latch_preexisting, const std::wstring& attempt_id) {
+    bool abandoned = false;
+    (void)vclient::uninstall_abort::abandon(
+        vclient::uninstall_abort::Attempt{ latch_preexisting, false },
+        vclient::uninstall_abort::real_ops(
+            attempt_id, [&abandoned] { abandoned = true; },
+            [](const std::string& t) { vclient::log::client(t); }));
+    vclient::bridge::g_uninstalling.store(false);
+    g_state.store(RunState::Serving);
+    if (!abandoned) return;
+    // After g_uninstalling is false: the watch stands down on either flag.
+    vclient::service_watch::resume();
+    if (g_transfer_wake) SetEvent(g_transfer_wake);
+    if (g_inbox_wake) SetEvent(g_inbox_wake);
+    (void)vclient::evidence::ee::signal_wake();
+}
+
 // THE ORDERED UNINSTALL (owner corrective spec 2026-09-04). Explicit user
 // uninstall outranks every automatic recovery behavior, and the order is
 // the contract:
@@ -834,6 +917,9 @@ void wait_for_undelivered_evidence() {
 //      Admin-directory process is gone (never partially uninstall under a
 //      live Admin; a refusal aborts with visible feedback and changes
 //      nothing);
+//   (every abort before the helper removes anything clears the latch this
+//   attempt wrote and restores residency: abort_serving_uninstall, owner
+//   brief 2026-12-11, audit D4);
 //   4a. (owner ruling 2026-10-22) wait while the signed-in evaluator's
 //      undelivered evidence is delivered: ends on an empty outbox or a
 //      60 s stall (PENDING OWNER DECISION), the rest stays local;
@@ -856,14 +942,21 @@ void run_uninstall_sequence(bool delete_data) {
 
     if (vclient::bridge::g_uninstalling.exchange(true)) return; // one teardown
     g_state.store(RunState::Uninstalling);
+    // An abort clears only a latch THIS attempt wrote and still owns
+    // (audit D4; client/uninstall_abort.hpp).
+    const bool latch_preexisting = vclient::lifecycle::uninstall_intent_active();
+    const std::wstring attempt_id = vclient::uninstall_abort::new_attempt_id();
 
     // 1. Durable intent, before anything else. A machine that cannot even
     // record the intent does not get a destructive teardown.
-    if (!vclient::lifecycle::set_uninstall_intent()) {
+    if (!vclient::uninstall_abort::claim(attempt_id)) {
         vclient::log::client("uninstall: intent latch could not be written; aborted");
         vclient::bridge::broadcast_uninstall_state("failed");
         vclient::bridge::g_uninstalling.store(false);
         g_state.store(RunState::Serving);
+        // Nothing to clear; the residency watch may have stood down on
+        // g_uninstalling meanwhile (audit D4).
+        vclient::service_watch::resume();
         return;
     }
     vclient::log::client(std::string("uninstall: intent recorded; teardown starting (") +
@@ -882,8 +975,7 @@ void run_uninstall_sequence(bool delete_data) {
         vclient::log::client("uninstall: active update did not unwind; aborted");
         vclient::bridge::broadcast_uninstall_state("failed");
         rc::update("Something went wrong.", "Try again in a moment.");
-        vclient::bridge::g_uninstalling.store(false);
-        g_state.store(RunState::Serving);
+        abort_serving_uninstall(latch_preexisting, attempt_id);
         return;
     }
     vclient::uninstall::reconcile_admin_update_residue();
@@ -892,17 +984,17 @@ void run_uninstall_sequence(bool delete_data) {
     vclient::self_update::discard_pending();
 
     // 4. Admin first, gracefully (the update path's own machinery). A
-    // refusal aborts the whole uninstall with nothing destroyed: the
-    // intent latch stays (self-heal keeps standing down) and the user
-    // gets clear feedback with a retry path.
+    // refusal aborts the whole uninstall with nothing destroyed: the user
+    // gets clear feedback with a retry path, and VIRULE stays operational
+    // (the latch this attempt wrote is cleared, residency restored; owner
+    // brief 2026-12-11, audit D4).
     if (ai::admin_running()) {
         vclient::log::client("uninstall: closing the running Admin gracefully");
         if (!ai::close_running_admin(30000)) {
             vclient::log::client("uninstall: the Admin did not close; nothing removed");
             vclient::bridge::broadcast_uninstall_state("failed");
             rc::update("Something went wrong.", "Close VIRULE and try again.");
-            vclient::bridge::g_uninstalling.store(false);
-            g_state.store(RunState::Serving);
+            abort_serving_uninstall(latch_preexisting, attempt_id);
             return;
         }
         vclient::log::client("uninstall: the Admin closed");
@@ -925,13 +1017,13 @@ void run_uninstall_sequence(bool delete_data) {
     // terminal message below); the helper (a %TEMP% copy of this exe)
     // owns the visible surface from here.
     vclient::bridge::stop_listening();
-    if (!vclient::uninstall::spawn_uninstall_helper(delete_data)) {
+    if (!vclient::uninstall::spawn_uninstall_helper(delete_data,
+                                                    latch_preexisting ? std::wstring() : attempt_id)) {
         vclient::log::client("uninstall: helper could not be started; nothing removed");
         vclient::bridge::restart_listening();
         vclient::bridge::broadcast_uninstall_state("failed");
         rc::update("Something went wrong.", "Try again in a moment.");
-        vclient::bridge::g_uninstalling.store(false);
-        g_state.store(RunState::Serving);
+        abort_serving_uninstall(latch_preexisting, attempt_id);
         return;
     }
 
@@ -971,8 +1063,21 @@ void begin_uninstall_async(bool delete_data) {
 // removes FILES, then REGISTRATIONS LAST, verifies the terminal state,
 // clears the intent latch LAST, and reports the outcome. A failure keeps
 // the latch and the registrations (the Windows-recoverable retry path)
-// and offers Try again right on the card.
-int run_finish_uninstall(unsigned long parent_pid, bool delete_data) {
+// and offers Try again right on the card. EXCEPTION (owner brief
+// 2026-12-11, audit D4): when nothing was removed (managed processes never
+// went away, so file removal never began) and the person dismisses the
+// card, a helper whose parent wrote the latch for THIS attempt
+// (`--latch-owner=<attempt id>`, and the latch still names that attempt)
+// clears it and starts the managed Client again, so VIRULE stays
+// operational. Once removal has begun, the latch stays. The helper never
+// writes the latch itself: before it waits for processes and immediately
+// before it removes anything it checks that the latch is still set and
+// still names its attempt (uninstall_abort::helper_may_remove); a latch
+// cleared meanwhile (a Setup install, the owning attempt's abort) or
+// claimed by another attempt means it removes nothing.
+int run_finish_uninstall(unsigned long parent_pid, bool delete_data,
+                         const std::wstring& latch_owner,
+                         const std::wstring& residency_seams) {
     namespace un = vclient::uninstall;
     namespace rc = vclient::result_card;
 
@@ -995,52 +1100,87 @@ int run_finish_uninstall(unsigned long parent_pid, bool delete_data) {
                  (rc::is_visible() ? "visible" : "NOT visible"));
 
     const std::wstring installed_exe = vclient::paths::installed_client_exe().wstring();
+    bool removal_began = false; // ever, in this helper (a Try again included)
 
     for (;;) {
         // Every managed process must be gone before files can go. The
         // parent client just exited; the Admin was closed before the
         // handoff; this is the verification, not the mechanism.
-        if (!un::wait_install_dir_processes_gone(30000)) {
+        auto may_remove = [&latch_owner] {
+            return vclient::uninstall_abort::helper_may_remove(
+                vclient::lifecycle::uninstall_intent_active(),
+                vclient::uninstall_abort::current_owner(), latch_owner);
+        };
+        if (!may_remove()) {
+            un::temp_log("helper: the intent latch is no longer this attempt's; nothing removed");
+            rc::update_to_action("Something went wrong.", "Try again");
+        } else if (!un::wait_install_dir_processes_gone(30000)) {
             un::temp_log("helper: managed processes still running; removal blocked");
             rc::update_to_action("Something went wrong.", "Try again");
         } else {
             un::reconcile_admin_update_residue();
-            if (un::remove_files(delete_data)) {
-                // 6-7. Files are gone; registrations go LAST, then the
-                // terminal state is verified and the latch cleared LAST.
-                un::remove_registrations(installed_exe);
-                std::error_code ec;
-                const bool clean =
-                    !std::filesystem::exists(vclient::paths::install_dir(), ec);
-                if (clean) {
-                    vclient::lifecycle::clear_uninstall_intent();
-                    un::temp_log("helper: uninstall complete; intent cleared");
-                    // The completion confirmation stays 5 s (audit
-                    // 2026-09-10; every other result keeps the default
-                    // life). Still click/Escape/Enter dismissible; the
-                    // wait below returns whenever the card goes.
-                    rc::update("VIRULE has been uninstalled.",
-                               delete_data ? "" : "Your local data was kept.",
-                               /*life_ms=*/5000);
-                    rc::wait_closed(12000);
-                    un::schedule_self_delete();
-                    return 0;
+            // The latch again, immediately before anything is removed.
+            if (!may_remove()) {
+                un::temp_log("helper: the intent latch is no longer this attempt's; nothing removed");
+                rc::update_to_action("Something went wrong.", "Try again");
+            } else {
+                removal_began = true;
+                if (un::remove_files(delete_data)) {
+                    // 6-7. Files are gone; registrations go LAST, then the
+                    // terminal state is verified and the latch cleared LAST.
+                    un::remove_registrations(installed_exe);
+                    std::error_code ec;
+                    const bool clean =
+                        !std::filesystem::exists(vclient::paths::install_dir(), ec);
+                    if (clean) {
+                        vclient::lifecycle::clear_uninstall_intent();
+                        un::temp_log("helper: uninstall complete; intent cleared");
+                        // The completion confirmation stays 5 s (audit
+                        // 2026-09-10; every other result keeps the default
+                        // life). Still click/Escape/Enter dismissible; the
+                        // wait below returns whenever the card goes.
+                        rc::update("VIRULE has been uninstalled.",
+                                   delete_data ? "" : "Your local data was kept.",
+                                   /*life_ms=*/5000);
+                        rc::wait_closed(12000);
+                        un::schedule_self_delete();
+                        return 0;
+                    }
                 }
+                un::temp_log("helper: file removal did not complete; latch and registrations kept");
+                rc::update_to_action("Something went wrong.", "Try again");
+                un::temp_log(std::string("helper: failure card ") +
+                             (rc::is_visible() ? "visible" : "NOT visible"));
             }
-            un::temp_log("helper: file removal did not complete; latch and registrations kept");
-            rc::update_to_action("Something went wrong.", "Try again");
-            un::temp_log(std::string("helper: failure card ") +
-                         (rc::is_visible() ? "visible" : "NOT visible"));
         }
 
         // Recoverable failure: intent latch kept, Apps & Features entry
         // kept (registrations are only ever removed after success), user
-        // offered an explicit retry. Dismissing the card leaves the
-        // machine recoverable through Apps & Features or a fresh Setup.
+        // offered an explicit retry. Dismissing the card (or its own
+        // timeout) leaves the machine recoverable through Apps & Features
+        // or a fresh Setup; when nothing was removed and this attempt owns
+        // the latch, VIRULE is started again instead (audit D4).
         for (;;) {
             if (rc::take_action_clicked()) break;
             if (!rc::is_visible()) {
-                un::temp_log("helper: failure card dismissed; leaving (retry via Apps & Features)");
+                if (!removal_began) {
+                    // Nothing was removed: abandon this attempt if it is
+                    // ours (an empty owner owns nothing; audit D4).
+                    (void)vclient::uninstall_abort::abandon(
+                        vclient::uninstall_abort::Attempt{ latch_owner.empty(), false },
+                        vclient::uninstall_abort::real_ops(
+                            latch_owner,
+                            [&residency_seams] {
+                                if (HANDLE h = vclient::residency::launch_managed(
+                                        vclient::paths::installed_client_exe(), L"", residency_seams)) {
+                                    CloseHandle(h);
+                                    un::temp_log("helper: VIRULE started again");
+                                }
+                            },
+                            [](const std::string& t) { un::temp_log("helper: " + t); }));
+                } else {
+                    un::temp_log("helper: failure card dismissed; leaving (retry via Apps & Features)");
+                }
                 un::schedule_self_delete();
                 return 1;
             }
@@ -1619,6 +1759,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring arg2 = (argc > 2) ? argv[2] : L"";
     bool no_register = false;
     bool delete_data_arg = false;
+    std::wstring latch_owner_arg;    // the helper: the attempt that wrote the latch (D4)
     bool dev_unsigned = false;       // signature gates only (dev)
     bool restarted = false;          // relaunched by WER after a crash
     bool restored = false;           // relaunched by VIRULE Service
@@ -1641,6 +1782,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const std::wstring arg = argv[i];
         if (arg == L"--no-register") no_register = true;
         if (arg == L"--delete-data") delete_data_arg = true;
+        if (arg.rfind(L"--latch-owner=", 0) == 0) latch_owner_arg = arg.substr(14);
         if (arg == L"--restarted") restarted = true;
         if (arg == L"--restored") restored = true;
         if (arg.rfind(L"--evidence-test-endpoint=", 0) == 0) {
@@ -1757,7 +1899,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (arg1 == L"--finish-uninstall") {
         unsigned long pid = 0;
         try { pid = std::stoul(arg2); } catch (...) {}
-        return run_finish_uninstall(pid, delete_data_arg);
+        return run_finish_uninstall(pid, delete_data_arg, latch_owner_arg, residency_seams);
     }
 
     // ---- helper mode (a %TEMP% copy finishing a client self-update) ----
@@ -1786,23 +1928,58 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (forward_to_running_instance(msg)) return 0;
         // No serving instance: this process runs the pre-teardown steps
         // itself. Intent FIRST, then Admin-close-first, then the helper.
-        if (!vclient::lifecycle::set_uninstall_intent()) return 1;
+        // An abort before the helper clears only a latch THIS attempt
+        // wrote, and starts VIRULE Service again only if it was resident
+        // before this attempt stopped it (owner brief 2026-12-11, audit D4).
+        const bool latch_preexisting = vclient::lifecycle::uninstall_intent_active();
+        const std::wstring attempt_id = vclient::uninstall_abort::new_attempt_id();
+        const bool service_was_resident =
+            vclient::residency::mutex_exists(vclient::residency::kServiceSingleton);
+        if (!vclient::uninstall_abort::claim(attempt_id)) return 1;
         vclient::residency::request_service_stop();
+        auto abandon_attempt = [&] {
+            (void)vclient::uninstall_abort::abandon(
+                vclient::uninstall_abort::Attempt{ latch_preexisting, false },
+                vclient::uninstall_abort::real_ops(
+                    attempt_id,
+                    [&] {
+                        if (!service_was_resident) return;
+                        // The stopped service must be gone first: a new one
+                        // leaves quietly while the old one holds the
+                        // singleton.
+                        if (!vclient::residency::stop_service_and_wait(15000)) {
+                            vclient::uninstall::temp_log(
+                                "uninstall: the previous VIRULE Service is still leaving; not started");
+                            return;
+                        }
+                        if (HANDLE h = vclient::residency::launch_managed(
+                                vclient::paths::installed_service_exe(), L"", residency_seams)) {
+                            CloseHandle(h);
+                            vclient::uninstall::temp_log("uninstall: VIRULE Service started again");
+                        } else {
+                            vclient::uninstall::temp_log("uninstall: VIRULE Service could not be started");
+                        }
+                    },
+                    [](const std::string& t) { vclient::uninstall::temp_log(t); }));
+        };
         vclient::result_card::show_working("Removing VIRULE\xE2\x80\xA6", "");
         vclient::uninstall::reconcile_admin_update_residue();
         if (vclient::admin_install::admin_running()) {
             if (!vclient::admin_install::close_running_admin(30000)) {
-                // Nothing was destroyed; the latch stays (self-heal keeps
-                // standing down) and Apps & Features remains the retry.
+                // Nothing was destroyed: VIRULE stays operational and Apps &
+                // Features remains the retry.
                 vclient::uninstall::temp_log(
                     "uninstall: the Admin did not close; nothing removed");
+                abandon_attempt();
                 vclient::result_card::update("Something went wrong.",
                                              "Close VIRULE and try again.");
                 vclient::result_card::wait_closed(12000);
                 return 1;
             }
         }
-        if (!vclient::uninstall::spawn_uninstall_helper(delete_data)) {
+        if (!vclient::uninstall::spawn_uninstall_helper(
+                delete_data, latch_preexisting ? std::wstring() : attempt_id)) {
+            abandon_attempt();
             vclient::result_card::update("Something went wrong.",
                                          "Try again in a moment.");
             vclient::result_card::wait_closed(12000);
@@ -1828,8 +2005,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // anything else that would fight the removal (a client started during
     // the teardown would hold the very files the helper is removing). The
     // helper mode and the --uninstall retry path were dispatched above;
-    // recovery from a stranded latch is an explicit gesture: retrying the
-    // uninstall, or a fresh Virule-Setup install (which clears the latch).
+    // an attempt that aborted with nothing removed has already cleared its
+    // own latch (audit D4); recovery from a latch stranded by a partial
+    // removal is an explicit gesture: retrying the uninstall, or a fresh
+    // Virule-Setup install (which clears the latch).
     if (vclient::lifecycle::uninstall_intent_active()) {
         vclient::uninstall::temp_log(
             "client: uninstall intent active; refusing to start");

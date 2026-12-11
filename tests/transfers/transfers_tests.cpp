@@ -73,12 +73,30 @@ static int g_failed = 0;
 } while (0)
 #define SECTION(name) std::printf("-- %s\n", name)
 
+// Every folder temp_root() makes is removed when the run ends, passed or
+// failed (the recovery, reverify, owner and art folders used to stay behind
+// in %TEMP%, 2026-12-11). GetTempPathW honors TMP, then TEMP.
+static std::vector<fs::path>& temp_roots() {
+    static std::vector<fs::path> roots;
+    return roots;
+}
+
+static void remove_temp_roots() {
+    for (const auto& p : temp_roots()) {
+        std::error_code ec;
+        fs::remove_all(p, ec);
+        if (ec || fs::exists(p, ec)) std::printf("note: could not remove %ls\n", p.c_str());
+    }
+    temp_roots().clear();
+}
+
 static fs::path temp_root(const char* tag) {
     wchar_t buf[MAX_PATH];
     GetTempPathW(MAX_PATH, buf);
     const fs::path p = fs::path(buf) / (std::wstring(L"virule-transfers-") + std::wstring(tag, tag + std::strlen(tag)) + L"-" +
                                        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     fs::create_directories(p);
+    temp_roots().push_back(p);
     return p;
 }
 
@@ -2283,6 +2301,7 @@ int main(int argc, char** argv) {
     test_finding_identity();
     test_launch_file_must_be_wrapper();
     test_upload_gate_real_defender();
+    remove_temp_roots();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

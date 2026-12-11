@@ -134,7 +134,14 @@ not KnownDLLs (bcrypt, crypt32, wintrust, version, wevtapi, winhttp,
 iphlpapi; `client/virule_client.vcxproj`), so a DLL planted beside the exe
 (the Downloads folder, the `%TEMP%` helper copies) is never loaded. The
 `%TEMP%` uninstall helper starts `cmd.exe` and `ping.exe` by their full
-System32 paths. The permanent signed Setup is unchanged. Manifest signing and
+System32 paths. SETUP, from source (owner answer 2026-12-11, "Harden in
+the re-cut"; in a signed Setup only from its next re-cut): `wWinMain` calls
+`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first, and
+`setup/virule_setup.vcxproj` delay-loads bcrypt, crypt32, wintrust, version,
+winhttp and iphlpapi, so a DLL planted beside Setup in Downloads is never
+loaded; `tests/setup_dll_hardening/check.ps1` checks the source and, with
+`-Setup <exe>`, that a built Setup imports only KnownDLLs directly (the
+pinned 2026-11-18 Setups do not: bcrypt, iphlpapi, version, winhttp). Manifest signing and
 a downgrade floor: a Client built from this source requires both (owner brief
 2026-12-03 item 10; "Signed release manifests" in "Post-quantum
 cryptography" below); the permanent signed Setups and already-installed
@@ -1046,7 +1053,9 @@ the race is not counted as a failure.
 INTENTIONAL EXITS WIN. On every wake a watcher decides, in order:
 
 1. the uninstall latch (`HKCU\Software\VIRULE\Lifecycle`) is set: stand
-   down for good (the service exits; the client's watch thread ends). Every
+   down (the service exits; the client's watch thread ends, and runs again
+   only if that attempt is abandoned with nothing removed,
+   `service_watch::resume`, "An aborted attempt"). Every
    uninstall entry point also sets `Local\VIRULE.Service.Stop` right after
    writing the latch, so the helper finds the install directory free;
 2. the peer is running: wait on it;
@@ -1149,10 +1158,10 @@ install flow offers the production Setup and reads the production approved
 Admin version (`src/install/useInstallFlow.tsx`, `src/config.ts`). Proof:
 `tests/environment/run_tests.bat` (the same test compiled as both builds).
 Setup's handoff listener (`src/setup/handoff_listener.hpp`) answers through
-the same function, so the rule is in Setup's SOURCE, but the permanent
-signed Setups (`release/setup`, The canonical Setup) were cut before it and
-keep accepting the development origins on 47613 until the owner re-cuts
-them.
+the same function, so the rule is in Setup's SOURCE and in the permanent
+signed Setups (`release/setup`, The canonical Setup), re-cut on 2026-11-18
+from 476c895, which contains it: the production Setup accepts no development origin on
+47613 in production.
 
 That sharing is the point rather than tidiness: the Admin host's client
 self-heal (`admin_host.cpp`, `client_health`) reads the SAME client-release
@@ -1356,13 +1365,23 @@ The protocol between Setup and the client (the handoff envelope,
 compatibility contract: every client must keep serving the canonical Setups.
 
 Both Setups are PERMANENT. A Setup re-cut happens only when the owner
-explicitly authorizes a change to Setup itself, and then BOTH downloaders
+explicitly authorizes a change to Setup itself. By default BOTH downloaders
 receive it together, from ONE source commit, and are signed and verified
 together: `build.ps1 -Stage setup -Environment Production` and
 `-Environment Staging`, sign both exact files with the VIRULE identity, then
 `helpers/approve_canonical_setup.ps1 -Production <file> -Staging <file>
 -SourceCommit <sha> -Replace` (it refuses to replace one environment alone),
-commit `release/setup/`, publish. Signing:
+commit `release/setup/`, publish. A STAGING-ONLY RE-CUT (owner answer
+2026-12-11, "Change the gate": a staging-only re-cut can be pinned;
+production's Setup binary and pin stay exactly as they are): build and sign
+the staging Setup only, then `approve_canonical_setup.ps1 -Staging <file>
+-SourceCommit <sha> -Replace -StagingOnly`. Every staging check still
+applies to the candidate (signature, VIRULE signer, timestamp, staging
+release repository and no production one); the canonical production Setup
+must verify against its pin before anything is written, its pin entry is
+carried over unchanged, and both are checked again afterwards. Each pin
+entry records its own `sourceCommit`. A production Setup is never replaced
+alone. Refusals: `tests/canonical_setup/approve_gate_test.ps1`. Signing:
 `VIRULE_SECURITY\artifact-signing\sign_client_setup.bat` signs the
 production build; `-Environment Staging` signs the staging build in its own
 `build\Release\x64\staging\` leaf (manifest group `clientSetupStaging`),
@@ -1376,7 +1395,9 @@ then `Assert-PublishedSetup`), because `publish.ps1` itself publishes the
 allowed was the first staging pin (2026-10-19), because no staging Setup
 existed.
 
-BOTH SETUPS SHARE ONE SOURCE (re-cut 2026-11-12 from ee930ec: the gated
+THE SETUPS' SOURCES: until a staging-only re-cut, both come from one
+commit (each pin entry's `sourceCommit` is the record). BOTH SHARED ONE
+SOURCE through the re-cut of 2026-11-18 (476c895; 2026-11-12 from ee930ec: the gated
 development seams; before that the 2026-10-31 re-cut, 3454b27; owner
 brief 2026-10-31): the production Setup gained what the staging one already
 had (the evaluator entry point, 0.9.9; the "Continuing…" card, 0.9.10) and
@@ -1556,8 +1577,8 @@ restores the binary being replaced.
 Development seams: `--dev-unsigned` waives only the signature gates;
 `--manifest-url=` fetches the manifest from a loopback server and relaxes
 only the repository pin; in source both are honored only in a sandboxed run
-(Setup's development seams); the permanent signed Setups still honor them
-ungated until their re-cut.
+(Setup's development seams); the permanent signed Setups carry the same
+gate (re-cut 2026-11-18 from 476c895, which contains it).
 
 ### Setup's one native surface
 
@@ -1624,6 +1645,14 @@ pending operation over while the install runs. CLOSED and versioned:
 
 - browser pages ONLY (an allowed Origin is REQUIRED; local no-Origin
   connections are dropped);
+- THIS WINDOWS USER ONLY and EXCLUSIVE (audit LA-5, 2026-12-11, source;
+  in a Setup only from its next owner-authorized re-cut): the listener is
+  bound with `SO_EXCLUSIVEADDRUSE`, and every accepted connection passes
+  `loopback_peer::check_peer` (same Windows user, fail closed) before a
+  byte is read, the bridge's own two rules. A refused page sees a closed
+  socket ("no Setup") and takes its existing fallback. A foreign process
+  that binds 47613 BEFORE Setup starts is not covered (audit LA-6);
+  tests `tests\setup_handoff`;
 - hello `{"virule_setup":1,"v":1}`;
 - exactly one envelope is kept (first valid wins):
   `{"type":"handoff","v":1,"op":"QA_ACCEPT","token","game"}` or
@@ -1902,7 +1931,8 @@ value `HKCU\Software\VIRULE\Lifecycle` / `UninstallInProgress`
 surviving process exits and partial failure, cleared LAST after a fully
 successful removal, or by an explicit Virule-Setup install (newer
 explicit intent in the opposite direction; also the stale-latch recovery
-path). The key path and value name are a CROSS-REPO CONTRACT: the VIRULE
+path), or by the attempt that wrote it when that attempt aborts with
+nothing removed (below, "An aborted attempt"). The key path and value name are a CROSS-REPO CONTRACT: the VIRULE
 Admin (admin_host `client_health`, virule.exe's launch cooperation)
 reads the same location with its own copy of the check. Every
 resurrection path on both sides honors it - self-heal, repair, on-demand
@@ -1916,7 +1946,7 @@ lifecycle operations (status carries `"uninstalling":true`;
 update is CANCELLED back to known-good (stage-boundary checks plus an
 abortable download; uninstall wins, never drained) -> update residue
 reconciled -> the Admin closed GRACEFULLY (a refusal aborts with NOTHING
-destroyed, failure push, latch kept) -> the signed-in evaluator's
+destroyed and a failure push; see "An aborted attempt") -> the signed-in evaluator's
 undelivered evidence is delivered while files keep being acknowledged
 (owner ruling 2026-10-22; ends on an empty outbox or a 60 s stall, PENDING
 OWNER DECISION; "Uninstall and undelivered evidence") -> the installation
@@ -1944,7 +1974,43 @@ whichever is first, then exits (`bridge::wait_pages_closed`). The site's
 15 s bridge-absence window (`REMOVAL_ABSENCE_CONFIRM_MS`) remains ONLY as
 the fallback for a client that died mid-teardown without sending it. A
 failed removal keeps the latch AND the registrations
-(Windows-recoverable) and offers Try again on the card.
+(Windows-recoverable) and offers Try again on the card (the exception,
+nothing removed: "An aborted attempt" below).
+
+AN ABORTED ATTEMPT LEAVES VIRULE OPERATIONAL. Owner brief 2026-12-11
+(audit D4 / UD2-5), verbatim: "Correct D4: a refused or unsuccessful
+uninstall must leave VIRULE operational." How the Client implements it
+(implementation, not an owner ruling; `src/client/uninstall_abort.hpp`,
+tests `tests\uninstall_abort`):
+- every entry point (the serving Client's teardown, the `--uninstall`
+  launcher) writes the latch together with its own attempt id
+  (`UninstallAttempt`, REG_SZ beside `UninstallInProgress`; nobody else
+  reads it). An entry point that starts while another attempt runs writes
+  its id too, so it becomes the owner;
+- an abort before the helper removes anything (the update did not unwind,
+  the Admin did not close, the helper could not be started) clears the
+  latch ONLY when this attempt wrote it (it was not already set) and still
+  owns it, confirms it reads clear, and THEN restores residency: the
+  serving Client resumes its service watch and wakes its paused drivers;
+  the launcher starts VIRULE Service again only if it was resident before
+  the attempt stopped it (after the old one is gone);
+- the `%TEMP%` helper (`--latch-owner=<id>` from its spawner) never
+  writes the latch: before it waits for processes and immediately before
+  it removes anything it checks that the latch is still set and still
+  names its attempt; a latch cleared meanwhile (a Setup install, the
+  owning attempt's abort) or claimed by another attempt means it removes
+  nothing. When managed
+  processes never went away (nothing removed) and the card is dismissed or
+  times out, a helper whose attempt still owns the latch clears it and
+  starts the managed Client;
+- KEPT, as before: a latch that predates the attempt, a latch another
+  attempt now owns, a PARTIAL removal (once `remove_files` has run in the
+  helper), and an attempt interrupted by a crash, kill or logoff; Try
+  again, Apps & Features and Setup stay the recovery there;
+- the cards and the site's `uninstall_state "failed"` are unchanged. An
+  abort after step 4b (the helper could not be started, or the helper's
+  blocked case) leaves the installation SIGNED OUT; VIRULE is operational
+  and the person signs in again.
 
 ## Installed capabilities (0.9.9) and account roles (0.9.12)
 
@@ -2801,6 +2867,47 @@ game before files its last session wrote are scanned (they are scanned
 when it exits). A staging build's development simulation
 (`dev_simulation.json` with no `evaluator.cred`) skips both; it is a
 developer's tool, never present on an evaluator's computer by itself.
+
+SIGN-OUT ENDS PLAY; SIGNING IN AGAIN RESTORES IT (owner brief 2026-12-11,
+A2, verbatim: "Signing out or revoking a device must prevent further
+evaluation launches under that installation's ended authorization. Signing
+in and establishing valid authorization again restores normal access where
+otherwise permitted. Do not cancel assignments, erase evidence or
+invalidate unrelated machine credentials."). The service (VIRULE_BACKEND
+migration 0046, `docs/EVALUATIONS.md` "the machine bound") authorizes a
+launch only while the sign-in that last PROVED this computer's evaluator
+binding is live. So step (1) is now (`src/client/launch_reproof.hpp`,
+`main.cpp` `prelaunch_service_check`): signed in and holding
+`evaluator.cred`, the binding is proved again (POST
+`/v1/assignments/credential`, this computer's proof of possession; the
+service answers the held credential unchanged), and the hybrid binding too
+when `evaluator_h1.cred` is held, BEFORE the ticket. The whole word has
+ONE 18 s budget (the old ticket-only worst case, so the folder walk keeps
+its margin inside the host's 30 s `game_launch` wait); a step the budget
+cannot start is "no answer". A request for which no authorization can be
+made reads signed out when the refused session refresh signed this
+installation out (a revoked device), otherwise "not asked" (the wrapper
+decides), never "offline". Nothing is cancelled, erased or re-issued. Proof
+`tests/launch_reproof/run_tests.bat`. DEPLOY ORDER (hard): this Client,
+then migration 0046, then the Worker (otherwise every existing evaluator is
+refused until proved again).
+
+THE PLAY STATE TABLE FOR SIGN-IN (workflow-integrity item 3; the rows are
+the agent's reading of A2, PENDING OWNER REVIEW; no new copy: "Sign in to
+continue." is the Desktop's existing signed-out sentence,
+`evaluations.service.signedOut`):
+
+| State | What the evaluator sees (Desktop, the Play note) | Controls |
+|---|---|---|
+| Signed in, binding proved, ticket 200 | the game starts (existing) | Play held while it runs (existing) |
+| Signed out, an evaluator credential held, Play pressed | "Sign in to continue." at once; nothing started, no request made | Play enabled; Sign In in the Account menu (existing) |
+| Signed in again, Play pressed (the retry) | the binding is proved under the new sign-in, then the ticket, then the game starts as in the first row | as the first row |
+| Device revoked elsewhere (account page, password change), Play pressed | when the service ends this sign-in (its session refresh refused), THIS Play shows "Sign in to continue." at once and the installation is signed out; otherwise the service's refusal of the proof or the ticket, or the wrapper's `not_authorized`, in the existing note | Play enabled |
+| No answer to the proof or the ticket | "Couldn't reach our servers right now." (existing) | Play enabled (ordinary retry) |
+
+A launch that bypasses the Client (a double-click, the wrapper's post-game
+Play) is refused by the wrapper's signed online check with its own
+sentence; that path is unchanged here.
 
 THE SERVICE'S SECURITY STATE (`src/client/security_marks.hpp`): the runtime
 report's answer `security_hold` / `security_protected`, and the pre-Play

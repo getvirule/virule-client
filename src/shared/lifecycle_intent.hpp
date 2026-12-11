@@ -11,13 +11,17 @@
 //   HKCU\Software\VIRULE\Lifecycle
 //     UninstallInProgress   REG_DWORD 1
 //     UninstallStartedUtc   REG_SZ    (inspection/forensics only)
+//     UninstallAttempt      REG_SZ    (the Client's attempt id, 2026-12-11;
+//                                      client/uninstall_abort.hpp; read by
+//                                      nobody else)
 //
 // Chosen properties (all required by the owner spec):
 //   - written BEFORE any destructive teardown starts;
 //   - survives Client exit, Admin exit and partial uninstall failure
 //     (the registry lives outside every directory uninstall removes);
 //   - easy to inspect and log;
-//   - removed LAST, only after successful uninstall completion.
+//   - removed LAST after successful uninstall completion, or when the
+//     attempt that wrote it aborts with nothing removed (below).
 //
 // It is deliberately NOT "the absence of the Apps & Features key": absence
 // is fragile against third-party cleaners and cannot distinguish a fresh
@@ -27,7 +31,11 @@
 // successful removal; (2) Virule-Setup at install time, because an explicit
 // later install is newer explicit user intent in the opposite direction
 // (this is also the recovery path for a latch stranded by a failed or
-// interrupted uninstall).
+// interrupted uninstall); (3) the Client, when the attempt that wrote it
+// aborts before anything was removed and still owns it
+// (client/uninstall_abort.hpp; owner brief 2026-12-11, audit D4: "a refused
+// or unsuccessful uninstall must leave VIRULE operational"). A partial
+// removal and an interrupted attempt keep it.
 //
 // The VIRULE Admin (admin_host client_health, virule.exe launch
 // cooperation) reads the same location with its own copy of this check;
@@ -94,8 +102,10 @@ inline bool set_uninstall_intent() {
     return ok;
 }
 
-// Clear the intent: ONLY after a fully successful uninstall, or from
-// Virule-Setup when an explicit install supersedes it.
+// Clear the intent: after a fully successful uninstall, from Virule-Setup
+// when an explicit install supersedes it, or for an attempt that aborted
+// with nothing removed (WHO CLEARS IT, above). Deleting the key takes the
+// attempt id with it.
 inline void clear_uninstall_intent() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kLifecycleKey, 0,
