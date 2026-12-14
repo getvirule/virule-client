@@ -254,6 +254,28 @@ int main() {
               purchase(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/checkouts","body":{}})") &&
               !purchase("{\"type\":\"account_api\",\"method\":\"GET\",\"path\":\"" + K + "/" + C + "\"}") &&
               !purchase("{\"type\":\"account_api\",\"method\":\"POST\",\"path\":\"" + K + "/" + C + "/cancel\",\"body\":{}}"));
+        // THE QUOTE (owner brief 2026-12-14): a developer POST, relayed, and never a purchase.
+        check("quote: a developer POST is relayed; a GET, the evaluator family and any longer path are not",
+              relay::admin_route_ok("POST", "/v1/evaluations/quote") && !relay::admin_route_ok("GET", "/v1/evaluations/quote") &&
+              !relay::admin_route_ok("POST", "/v1/assignments/quote") && !relay::admin_route_ok("POST", "/v1/evaluations/quote/" + C));
+        check("availability: the one public route is relayed as a developer GET only",
+              relay::admin_route_ok("GET", "/v1/evaluations/availability") && !relay::admin_route_ok("POST", "/v1/evaluations/availability") &&
+              !relay::admin_route_ok("GET", "/v1/assignments/availability") && !relay::admin_route_ok("GET", "/v1/evaluations/availability/" + C));
+        const auto pub = [](const std::string& m) { return relay::is_public(relay::parse(m)); };
+        check("availability: exactly GET /v1/evaluations/availability is public (sent with no authorization)",
+              pub(R"({"type":"account_api","method":"GET","path":"/v1/evaluations/availability"})"));
+        check("availability: nothing else is public: the quote, a purchase, a Checkout, the developer view, a POST of it, the evaluator family",
+              !pub(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/quote","body":{"code":"x"}})") &&
+              !pub(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/purchases","body":{"quantity":1}})") &&
+              !pub(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/checkouts","body":{"quantity":1}})") &&
+              !pub(R"({"type":"account_api","method":"GET","path":"/v1/evaluations"})") &&
+              !pub(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/availability","body":{}})") &&
+              !pub(R"({"type":"account_api","method":"GET","path":"/v1/assignments/availability"})") &&
+              !pub(R"({"type":"account_api","method":"GET","path":"/v1/evaluations/availability/x"})"));
+        check("availability: it is NOT a purchase",
+              !purchase(R"({"type":"account_api","method":"GET","path":"/v1/evaluations/availability"})"));
+        check("quote: it is NOT a purchase (it buys nothing; no readiness gate)",
+              !purchase(R"({"type":"account_api","method":"POST","path":"/v1/evaluations/quote","body":{"code":"x"}})"));
         check("the OK of an evaluation a financial hold ended is relayed, nothing else of it",
               relay::admin_route_ok("POST", "/v1/assignments/" + C + "/ended/seen") && !relay::admin_route_ok("GET", "/v1/assignments/" + C + "/ended/seen") &&
               !relay::admin_route_ok("POST", "/v1/assignments/xyz/ended/seen") && !relay::admin_route_ok("POST", "/v1/assignments/" + C + "/ended"));

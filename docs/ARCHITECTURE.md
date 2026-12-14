@@ -812,7 +812,18 @@ allowed origin, gets `error`). Service side: `VIRULE_BACKEND/docs/ACCOUNTS.md`.
     decides it before anything is sent; no Stripe secret or key ever reaches
     the Client, which only relays the service's answer with the hosted page's
     address), and the evaluator's acknowledgement of a financial end, POST
-    `<a>/ended/seen`. VIRULE Desktop requires 0.9.28 (its minimum Client). The routes of the Client's own drivers
+    `<a>/ended/seen`. VIRULE Desktop requires 0.9.28 (its minimum Client).
+    SINCE 0.9.42 (owner brief 2026-12-14, complimentary evaluations and
+    coupons, VIRULE_BACKEND `docs/FINANCE.md`): the developer's QUOTE, POST
+    `quote` (whether public purchasing is open and what a purchase with a code
+    costs; it writes nothing, so it is NOT `is_purchase` and no readiness gate
+    stands before it). A code rides in the body of the existing `purchases`
+    and `checkouts` requests, which keep their gate. THE ONE PUBLIC REQUEST
+    (owner answer 2026-12-14, second round): GET `/v1/evaluations/availability`
+    (`is_public`) is sent with NO authorization (no token, no DPoP proof, no
+    device key), signed in or out, and answers one boolean; its answer names
+    the account signed in here, if any. Nothing else is ever sent without the
+    account. VIRULE Desktop requires 0.9.42. The routes of the Client's own drivers
     (`credential`, `<a>/runtime`, both `security/incident`, `<a>/download`
     and its `complete`/`failed`, `games/<id>/uploads`, `uploads/*`,
     `<a>/evidence/*`, `<a>/progress`, `early-completion`, `report`, `art`,

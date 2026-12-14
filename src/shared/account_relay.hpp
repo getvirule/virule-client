@@ -131,6 +131,9 @@ inline bool admin_route_ok(const std::string& method, const std::string& path) {
     }
     if (method == "GET") {
         if (n == 0) return true;   // the developer view, the evaluator workspace
+        // Whether public purchasing is open (owner answer 2026-12-14, second
+        // round): the one PUBLIC route (is_public), relayed signed in or out.
+        if (dev && n == 1 && at(0) == "availability") return true;
         // A Stripe Checkout's state (owner brief 2026-11-10): the developer's
         // VIRULE Desktop reads it while the hosted payment page is open; the
         // service, never the browser's return, decides that it was paid.
@@ -140,7 +143,12 @@ inline bool admin_route_ok(const std::string& method, const std::string& path) {
     if (dev) {
         // A purchase: the simulated settlement (staging) or a Stripe Checkout
         // the service prices and creates (owner brief 2026-11-10).
-        if (n == 1) return at(0) == "purchases" || at(0) == "checkouts" || at(0) == "seen";
+        // The QUOTE (owner brief 2026-12-14, complimentary evaluations and
+        // coupons): whether public purchasing is open and what a purchase with
+        // a code would cost, as the service prices it. It writes nothing and
+        // buys nothing, so it is NOT a purchase (is_purchase): no readiness
+        // gate stands before it.
+        if (n == 1) return at(0) == "purchases" || at(0) == "checkouts" || at(0) == "seen" || at(0) == "quote";
         if (n == 2) return (at(0) == "games" && is_id(at(1))) || (is_id(at(0)) && at(1) == "rating");   // the profile; a rating
         if (n == 3) {
             if (at(0) == "checkouts" && is_id(at(1)) && at(2) == "cancel") return true;                // stop an unpaid Checkout
@@ -238,6 +246,19 @@ inline bool is_purchase(const Request& r) {
     // A Stripe Checkout's creation is a purchase too (owner brief 2026-11-10):
     // the same readiness gate decides it before anything is sent.
     return r.ok && r.method == "POST" && (r.path == "/v1/evaluations/purchases" || r.path == "/v1/evaluations/checkouts");
+}
+
+/** THE ONE PUBLIC REQUEST (owner answer 2026-12-14, second round: "Make public
+ *  purchasing availability readable without signing in. ... Code validation
+ *  and redemption remain authenticated."): GET /v1/evaluations/availability,
+ *  exactly, which the service answers with one boolean and nothing of any
+ *  account. api_call sends it WITHOUT this installation's authorization (no
+ *  token, no DPoP proof, no device key), signed in or out, so it can never
+ *  carry the account's authority anywhere. Every other request, the quote
+ *  and the purchase included, still needs the signed-in account. Decided on
+ *  the PARSED request, as is_purchase is. */
+inline bool is_public(const Request& r) {
+    return r.ok && r.method == "GET" && r.path == "/v1/evaluations/availability";
 }
 
 /** POST /v1/assignments/<id>/resume: the assignment id, else "". */

@@ -1421,6 +1421,26 @@ inline std::string api_call(const std::string& message) {
     const std::string& method = req.method;
     const std::string& path = req.path;
     const std::string& body = req.body;
+    // THE ONE PUBLIC REQUEST (shared/account_relay.hpp is_public; owner answer
+    // 2026-12-14, second round): whether public purchasing is open, readable
+    // signed out. Sent with NO authorization at all (no token, no DPoP proof,
+    // no device key touched), so it carries no account's authority; the
+    // answer names the account signed in here, if any, only so VIRULE Desktop
+    // takes it as the answer to the call it made (it holds nothing of that
+    // account). No answer is "offline", as for any call, without marking the
+    // account offline (nothing of the account was tried).
+    if (relay::is_public(req)) {
+        std::string as;
+        if (!signed_in_email(as)) as.clear();
+        const Endpoint e = api_endpoint();
+        Reply r;
+        http::Timeouts t;
+        t.receive_ms = 20000;
+        (void)http::request(L"GET", e.host.c_str(), e.port, e.secure, widen(path), L"", "", 64 * 1024, r.status, r.body, t);
+        if (r.status == 0) return relay::failure("offline");
+        const std::string out = relay::answer(r.status, r.body, as);
+        return out.size() > relay::kMaxAnswerBytes ? relay::failure("too_large") : out;
+    }
     {
         std::lock_guard<std::mutex> lock(st().m);
         ensure_loaded_locked(st());
